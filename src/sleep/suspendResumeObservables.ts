@@ -34,6 +34,13 @@ declare global {
 }
 
 export function getSuspendResumeObservable() {
+  // The global may legitimately be missing (plugin loaded before the
+  // Steam UI initialised, or a Steam build that renamed the store). This
+  // is also re-checked from a 10s interval, so throwing here would spam
+  // the log with uncaught TypeErrors.
+  if (typeof SuspendResumeStore === "undefined" || !SuspendResumeStore) {
+    return undefined;
+  }
   const suspendingMobXObservable = getMobxObservable(
     SuspendResumeStore,
     "m_bSuspending",

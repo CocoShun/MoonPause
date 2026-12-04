@@ -2,6 +2,8 @@ import sys
 import subprocess
 import os
 import asyncio
+import tempfile
+import time
 from typing import Any
 
 # The decky plugin module is located at decky-loader/plugin
@@ -39,6 +41,18 @@ def get_all_children(pid: int) -> list[str]:
         return pids
 
 class Plugin:
+    # How long the legacy log fallback streams before the journal is
+    # probed again.
+    LOG_FALLBACK_SECONDS = 60
+    # A journalctl that exits faster than this is treated as broken
+    # rather than as "ran fine, reattach" - otherwise a journal that is
+    # readable only by root makes the monitor loop spin on 1s restarts.
+    JOURNAL_MIN_UPTIME_SECONDS = 5
+
+    # Suspend/resume timing (kept as attributes so tests can shorten them).
+    SUSPEND_SAFETY_SECONDS = 30
+    RESUME_GRACE_SECONDS = 10
+
     def __init__(self):
         self.stream_monitor_task = None
         self.streaming_active = True
@@ -68,6 +82,15 @@ class Plugin:
         # doesn't stay stuck True forever, which would otherwise
         # permanently suppress streaming auto-pause.
         self.suspend_safety_task = None
+        # Incremented on every suspend; the post-resume grace timer and
+        # the safety valve only clear system_suspending if the suspend
+        # they were created for is still the current one, so a stale
+        # timer cannot clobber a newer suspend/resume cycle.
+        self.suspend_generation = 0
+        # Post-resume grace timer (10s). Scheduled instead of sleeping
+        # inside _on_resume so the dbus loop keeps reading PrepareForSleep
+        # events while the grace period runs.
+        self.resume_grace_task = None
         # Pushed from the frontend (backend.ts) every time its own
         # focus-change handler identifies the currently-focused game.
         # Lets the streaming-pause handler and the suspend/resume
@@ -91,6 +114,8 @@ class Plugin:
             self.suspend_resume_task.cancel()
         if self.suspend_safety_task:
             self.suspend_safety_task.cancel()
+        if self.resume_grace_task:
+            self.resume_grace_task.cancel()
 
     # Function called after `_unload` during uninstall, utilize this to clean up processes and other remnants of your
     # plugin that may remain on the system
@@ -128,29 +153,48 @@ class Plugin:
         home_dir = os.path.expanduser("~")
         log_path = os.path.join(home_dir, SUNSHINE_LOG_RELPATH)
 
+        # Consecutive journal attach failures. journalctl can exit right
+        # after starting (unreadable user journal, rate limiting on the
+        # user manager, ...). Retrying it in a tight 1s loop would spin
+        # forever and flood the log, so after the first failure we keep
+        # the log tailer running and back off the journal probe.
+        failures = 0
+
         while True:
+            attached = False
             try:
                 attached = await self._watch_sunshine_journal()
-                if attached:
-                    # journalctl ran fine and then exited (journald or the
-                    # user manager restarted, the unit vanished, ...).
-                    # Reattach quickly; no need to involve the fallback.
-                    await asyncio.sleep(1)
-                    continue
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 decky_plugin.logger.error(f"[pause-games] journal monitor error: {e}")
 
-            # No usable journal: keep streaming pause working via the
-            # legacy log tailer and retry the journal again later.
-            decky_plugin.logger.warning(
-                "[pause-games] sunshine journal unavailable, "
-                f"falling back to {log_path}"
-            )
+            if attached:
+                # journalctl ran fine and then exited (journald or the
+                # user manager restarted, the unit vanished, ...).
+                # Reattach quickly; no need to involve the fallback.
+                failures = 0
+                await asyncio.sleep(1)
+                continue
+
+            failures += 1
+            if failures == 1:
+                decky_plugin.logger.warning(
+                    "[pause-games] sunshine journal unavailable, "
+                    f"falling back to {log_path}"
+                )
+            elif failures % 10 == 0:
+                decky_plugin.logger.warning(
+                    "[pause-games] still without a usable sunshine journal "
+                    f"after {failures} attempts, keeping the log fallback"
+                )
+
+            # Keep streaming pause working via the legacy log tailer
+            # while the journal is unusable.
             try:
                 await asyncio.wait_for(
-                    self._tail_sunshine_log_once(log_path), timeout=60
+                    self._tail_sunshine_log_once(log_path),
+                    timeout=self.LOG_FALLBACK_SECONDS,
                 )
             except asyncio.TimeoutError:
                 pass
@@ -158,7 +202,12 @@ class Plugin:
                 raise
             except Exception as e:
                 decky_plugin.logger.error(f"[pause-games] log fallback error: {e}")
-            await asyncio.sleep(2)
+
+            # 2s, 4s, 8s ... capped at 60s. The first retry keeps the old
+            # cadence; later ones stop a repeatedly-dying journalctl from
+            # burning CPU.
+            backoff = 2 if failures == 1 else min(2 ** min(failures, 6), 60)
+            await asyncio.sleep(backoff)
 
     # -- journalctl helpers ---------------------------------------------
 
@@ -227,6 +276,11 @@ class Plugin:
         return False
 
     async def _follow_sunshine_journal(self, env: dict[str, str]) -> bool:
+        # journalctl's stderr goes to a temp file rather than a pipe: a
+        # pipe could fill up and block journalctl, and DEVNULL would throw
+        # away the only explanation when it exits immediately (unreadable
+        # user journal, bad unit name, ...).
+        errlog = tempfile.TemporaryFile()
         try:
             process = await asyncio.create_subprocess_exec(
                 "journalctl", "--user",
@@ -236,36 +290,63 @@ class Plugin:
                 "--no-pager",
                 "-o", "cat", # "[<ts>]: Info: CLIENT CONNECTED"
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=errlog,
                 env=env,
             )
         except Exception as e:
             decky_plugin.logger.error(f"[pause-games] failed to start journalctl: {e}")
+            errlog.close()
             return False
 
+        started = time.monotonic()
         try:
-            while True:
-                raw_line = await process.stdout.readline()
-                if not raw_line:
-                    decky_plugin.logger.warning(
-                        "[pause-games] journalctl exited unexpectedly, restarting"
-                    )
-                    break
-                try:
-                    await self._handle_sunshine_event(
-                        raw_line.decode(errors="ignore")
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    decky_plugin.logger.error(
-                        f"[pause-games] error handling journal line: {e}"
-                    )
+            try:
+                while True:
+                    raw_line = await process.stdout.readline()
+                    if not raw_line:
+                        break
+                    try:
+                        await self._handle_sunshine_event(
+                            raw_line.decode(errors="ignore")
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        decky_plugin.logger.error(
+                            f"[pause-games] error handling journal line: {e}"
+                        )
+            finally:
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                        await process.wait()
+                    except Exception:
+                        pass
+
+            elapsed = time.monotonic() - started
+
+            try:
+                errlog.seek(0)
+                err_text = errlog.read().decode(errors="ignore").strip()
+            except Exception:
+                err_text = ""
+            if err_text:
+                decky_plugin.logger.warning(
+                    "[pause-games] journalctl stderr: " + err_text[:500]
+                )
+
+            if elapsed < self.JOURNAL_MIN_UPTIME_SECONDS:
+                # Exited before it could deliver anything: treat it as
+                # "journal unavailable" instead of "exited fine, reattach
+                # in 1s" - the latter spins the monitor loop forever.
+                decky_plugin.logger.warning(
+                    "[pause-games] journalctl exited after "
+                    f"{elapsed:.1f}s, treating the journal as unavailable"
+                )
+                return False
+            return True
         finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        return True
+            errlog.close()
 
     # -- legacy fallback: tail sunshine.log ------------------------------
     # Kept for systems where the unit above is not a user service. Same
@@ -316,6 +397,26 @@ class Plugin:
                     return  # outer loop will call this function again
         finally:
             f.close()
+
+    async def _active_game_pid(self) -> int:
+        """Resolve the game the user is currently playing.
+
+        focused_pid comes from the frontend's focus-change handler, but
+        that handler only fires on a focus *change*: after a plugin reload
+        while a game is already focused, focused_pid stays 0 until focus
+        moves again. Fall back to the last appid the frontend reported
+        before the reload so streaming pause / resume-on-wake still work.
+        """
+        if self.focused_pid:
+            return self.focused_pid
+        appid = 0
+        try:
+            appid = int(self.settings.getSetting("lastFocusedAppid", 0) or 0)
+        except (TypeError, ValueError):
+            appid = 0
+        if not appid:
+            return 0
+        return await self.pid_from_appid(appid)
 
     async def _handle_sunshine_event(self, line: str):
         # ---------------------------------------------------------------
@@ -387,7 +488,7 @@ class Plugin:
             # the same signal setupFocusChangeHandler itself uses, kept
             # up to date via set_focused_pid() - rather than deriving our
             # own notion of "active" via a pgrep heuristic.
-            game_pid = self.focused_pid
+            game_pid = await self._active_game_pid()
             if game_pid and not await self.is_paused(game_pid):
                 game_appid = await self.appid_from_pid(game_pid)
                 disabled_games = set(self.settings.getSetting("noAutoPauseSet", []))
@@ -397,7 +498,9 @@ class Plugin:
                         decky_plugin.logger.info(
                             f"[pause-games] CLIENT DISCONNECTED: paused pid {game_pid} (appid {game_appid})"
                         )
-                        self.sunshine_paused_appid = game_appid
+                        # appid 0 means "could not resolve" - don't store
+                        # a bogus 0 for the resume-on-connect path.
+                        self.sunshine_paused_appid = game_appid or None
 
     # -------------------------------------------------------------------
     # OS-level suspend/resume detection (systemd-logind)
@@ -465,21 +568,36 @@ class Plugin:
 
     async def _on_suspend(self):
         decky_plugin.logger.info("[pause-games] PrepareForSleep(true): suspend starting")
+        self.suspend_generation += 1
         self.system_suspending = True
         if self.suspend_safety_task:
             self.suspend_safety_task.cancel()
-        self.suspend_safety_task = asyncio.create_task(self._suspend_safety_reset())
+        if self.resume_grace_task:
+            # A suspend during the post-resume grace wins over the grace
+            # timer; otherwise the timer would clear the new suspend's
+            # suppression when it fires.
+            self.resume_grace_task.cancel()
+            self.resume_grace_task = None
+        self.suspend_safety_task = asyncio.create_task(
+            self._suspend_safety_reset(self.suspend_generation)
+        )
 
-    async def _suspend_safety_reset(self):
+    async def _suspend_safety_reset(self, generation: int):
         try:
-            await asyncio.sleep(30)
-            decky_plugin.logger.warning(
-                "[pause-games] no resume signal received within 30s of suspend - "
-                "clearing system_suspending as a safety valve"
-            )
-            self.system_suspending = False
+            await asyncio.sleep(self.SUSPEND_SAFETY_SECONDS)
         except asyncio.CancelledError:
-            pass
+            return
+        # A newer suspend owns the flag now, or the resume handler already
+        # cleared it. Either way this timer is stale and must not touch
+        # system_suspending.
+        if generation != self.suspend_generation or not self.system_suspending:
+            return
+        decky_plugin.logger.warning(
+            "[pause-games] no resume signal received within "
+            f"{self.SUSPEND_SAFETY_SECONDS}s of suspend - "
+            "clearing system_suspending as a safety valve"
+        )
+        self.system_suspending = False
 
     async def _on_resume(self):
         decky_plugin.logger.info("[pause-games] PrepareForSleep(false): resume detected")
@@ -520,8 +638,9 @@ class Plugin:
         # whichever of those calls landed last, not reliably the active
         # game. focused_pid only ever comes from the one place in
         # backend.ts that identifies the actually-focused game.
-        if self.focused_pid:
-            await resume_if_paused(self.focused_pid, "focused_pid")
+        game_pid = await self._active_game_pid()
+        if game_pid:
+            await resume_if_paused(game_pid, "focused_pid")
         else:
             decky_plugin.logger.info("[pause-games] no focused_pid tracked")
 
@@ -541,8 +660,24 @@ class Plugin:
         # catch up on any backlog before we stop suppressing streaming-triggered
         # auto-pause. Any CLIENT DISCONNECTED it processes in this window
         # is treated as a stale echo of the same suspend event, not a
-        # genuine new disconnect.
-        await asyncio.sleep(10)
+        # genuine new disconnect. Scheduled as a task instead of awaited
+        # inline so the dbus loop keeps reading PrepareForSleep events;
+        # a new suspend bumps the generation and cancels this task, so a
+        # stale timer can never clear the new suspend's flag.
+        if self.resume_grace_task:
+            self.resume_grace_task.cancel()
+        self.resume_grace_task = asyncio.create_task(
+            self._end_resume_grace(self.suspend_generation)
+        )
+
+    async def _end_resume_grace(self, generation: int):
+        try:
+            await asyncio.sleep(self.RESUME_GRACE_SECONDS)
+        except asyncio.CancelledError:
+            return
+        if generation != self.suspend_generation:
+            # A newer suspend took over while the grace was running.
+            return
         self.system_suspending = False
         decky_plugin.logger.info("[pause-games] post-resume grace period over, system_suspending cleared")
 
@@ -695,8 +830,17 @@ class Plugin:
     async def load_settings(self) -> dict[str, Any]:
         return self.settings.settings
 
-    async def set_focused_pid(self, pid: int) -> None:
+    async def set_focused_pid(self, pid: int, appid: int = 0) -> None:
         self.focused_pid = pid
+        if appid:
+            # Persist the appid so a plugin reload that happens while a
+            # game is already focused (no focus-change event follows)
+            # can still resolve the active game for streaming pause and
+            # resume-on-wake.
+            try:
+                self.settings.setSetting("lastFocusedAppid", int(appid))
+            except Exception:
+                pass
 
     async def save_setting(self, key: str, value: Any) -> None:
         self.settings.setSetting(key, value)

@@ -381,34 +381,45 @@ export function setupSuspendResumeHandler(): () => void {
   let unregisterOnResumeFromSuspend: (() => void) | undefined;
 
   const subscribeToObservable = () => {
-    const observable = getSuspendResumeObservable();
-    if (!observable || observable === currentObservable) {
-      return;
+    // This runs from an interval as well as at setup time, so anything
+    // that can throw (missing SuspendResumeStore, a torn-down mobx box)
+    // must not escape - an uncaught error every 10s is worse than a
+    // missed transition.
+    try {
+      const observable = getSuspendResumeObservable();
+      if (!observable || observable === currentObservable) {
+        return;
+      }
+      unregisterOnSuspendRequest?.();
+      unregisterOnResumeFromSuspend?.();
+      currentObservable = observable;
+
+      // Note: If newValue is TRUE then it's suspending, otherwise it's resuming.
+      unregisterOnSuspendRequest = observable.observe_((change) => {
+        const { newValue } = change;
+        console.log({ info: `PG-Suspending: mobX suspend triggered with ${newValue}` });
+        if (!newValue) {
+          return;
+        }
+        console.log({ info: `PG: Suspending Games (If toggle is enabled)...` });
+        onSuspend();
+      });
+
+      unregisterOnResumeFromSuspend = observable.observe_((change) => {
+        const { newValue } = change;
+        console.log({ info: `PG-Resuming: mobX suspend triggered with ${newValue}` });
+        if (newValue) {
+          return;
+        }
+        console.log({ info: `PG: Resuming Games (If toggle is enabled)...` });
+        onResume();
+      });
+    } catch (e) {
+      console.warn(
+        "PG: failed to subscribe to the suspend/resume observable, will retry",
+        e,
+      );
     }
-    unregisterOnSuspendRequest?.();
-    unregisterOnResumeFromSuspend?.();
-    currentObservable = observable;
-
-    // Note: If newValue is TRUE then it's suspending, otherwise it's resuming.
-    unregisterOnSuspendRequest = observable.observe_((change) => {
-      const { newValue } = change;
-      console.log({ info: `PG-Suspending: mobX suspend triggered with ${newValue}` });
-      if (!newValue) {
-        return;
-      }
-      console.log({ info: `PG: Suspending Games (If toggle is enabled)...` });
-      onSuspend();
-    });
-
-    unregisterOnResumeFromSuspend = observable.observe_((change) => {
-      const { newValue } = change;
-      console.log({ info: `PG-Resuming: mobX suspend triggered with ${newValue}` });
-      if (newValue) {
-        return;
-      }
-      console.log({ info: `PG: Resuming Games (If toggle is enabled)...` });
-      onResume();
-    });
   };
 
   subscribeToObservable();
@@ -522,7 +533,7 @@ export function setupFocusChangeHandler(): () => void {
               // handler) key off the same notion of "the currently
               // focused game" that this frontend uses, instead of it
               // deriving its own.
-              await set_focused_pid(appMD.instanceid);
+              await set_focused_pid(appMD.instanceid, Number(a.appid));
               if (appMD.is_paused) {
                 appMD.is_paused = !(await resume(appMD.instanceid));
                 appMD.pause_state_callbacks.forEach((cb) =>
