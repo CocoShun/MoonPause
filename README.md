@@ -4,7 +4,7 @@ Original Repo: https://github.com/popsUlfr/SDH-PauseGames
 
 This is a continuation of **popsUlfr's Pause Games** plugin, updated to support the latest Decky Loader and new features.
 
-Forked from the "https://github.com/wynn1212/SDH-PauseGames/tree/main" repo mainained by wynn1212. All funtion in the original plugin is untouched, with additional support for auto pause/unpause of the active game upon moonlight streaming loss/resume. The auto streaming pause/unpause works by constantly monitoring the sunshine logs located at "/home/username/.config/sunshine/sunshine.log", looking for "CLIENT CONNECTED" and "CLIENT DISCONNECTED" to trigger the pause/unpase event. 
+Forked from the "https://github.com/wynn1212/SDH-PauseGames/tree/main" repo mainained by wynn1212. All funtion in the original plugin is untouched, with additional support for auto pause/unpause of the active game upon moonlight streaming loss/resume. The auto streaming pause/unpause works by following the systemd journal of the Sunshine user service (`journalctl --user -u app-dev.lizardbyte.app.Sunshine.service`), looking for "CLIENT CONNECTED" and "CLIENT DISCONNECTED" to trigger the pause/unpause event. Tailing `~/.config/sunshine/sunshine.log` is kept only as a fallback for systems where the Sunshine service is not a systemd user unit. 
 
 
 A big thanks to **popsUlfr** for developing this amazing plugin!

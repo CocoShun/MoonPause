@@ -10,6 +10,13 @@ from typing import Any
 import decky_plugin
 from settings import SettingsManager
 
+# The Sunshine Flatpak installs its daemon as a systemd *user* unit. We
+# follow that unit's journal to learn when a streaming client connects or
+# disconnects.
+SUNSHINE_USER_UNIT = "app-dev.lizardbyte.app.Sunshine.service"
+# Legacy fallback: where Sunshine writes its own log file.
+SUNSHINE_LOG_RELPATH = ".config/sunshine/sunshine.log"
+
 def get_all_children(pid: int) -> list[str]:
     pids = []
     tmpPids = [str(pid)]
@@ -52,9 +59,9 @@ class Plugin:
         # overlay-pause / pause-before-suspend mechanisms that are
         # already responsible for this transition. The post-resume grace
         # period additionally absorbs a CLIENT DISCONNECTED line that
-        # Sunshine wrote while the log tailer was frozen during suspend
-        # and only gets around to processing after the resume handler
-        # already ran.
+        # Sunshine wrote while the journal watcher was frozen during
+        # suspend (journald hands it to us once we resume) and that only
+        # gets processed after the resume handler already ran.
         self.system_suspending = False
         # Safety valve: if _on_resume never fires (dbus-monitor died,
         # missed the signal, etc), this guarantees system_suspending
@@ -72,7 +79,7 @@ class Plugin:
     async def _main(self):
         self.settings = SettingsManager(name="settings", settings_directory=decky_plugin.DECKY_PLUGIN_SETTINGS_DIR)
         self.settings.read()
-        self.stream_monitor_task = asyncio.create_task(self.monitor_sunshine_logs())
+        self.stream_monitor_task = asyncio.create_task(self.monitor_sunshine_stream_events())
         self.suspend_resume_task = asyncio.create_task(self.monitor_suspend_resume())
 
     # Function called first during the unload process, utilize this to handle your plugin being stopped, but not
@@ -95,31 +102,178 @@ class Plugin:
         pass
 
     # -------------------------------------------------------------------
-    # Sunshine log tailing
+    # Sunshine stream event monitoring (journalctl)
     # -------------------------------------------------------------------
-    # Sunshine can be restarted (e.g. around system sleep/resume, or after
-    # a client disconnect/reconnect glitch), which either truncates
-    # sunshine.log in place or recreates it at the same path with a new
-    # inode. A naive "open once, seek to end, readline() forever" tail
-    # will silently stop seeing new lines in that situation (no
-    # exception is raised - the fd just parks at an EOF that no longer
-    # advances). This loop detects both cases (inode/device change, or
-    # size shrinking below our last read position) and reopens fresh.
+    # We used to tail ~/.config/sunshine/sunshine.log looking for "CLIENT
+    # CONNECTED" / "CLIENT DISCONNECTED" lines. That is fragile: Sunshine
+    # truncates or recreates the file on every restart (e.g. around system
+    # sleep/resume, or after a client reconnect glitch), so a naive tailer
+    # silently parks at an EOF that never advances again, and the path
+    # itself depends on Sunshine's prefix/config.
+    #
+    # We now follow the journal of the Sunshine user service instead:
+    #
+    #   journalctl --user -u app-dev.lizardbyte.app.Sunshine.service \
+    #              -f -n 0 --no-pager -o cat
+    #
+    # journald handles rotation and Sunshine restarts for us, and the unit
+    # name is stable, so there is no inode/truncation bookkeeping left to
+    # do. The old log tailer is kept below purely as a fallback for
+    # systems where the Sunshine service is not a systemd *user* unit, or
+    # where the user journal is not reachable from the plugin's
+    # environment.
     # -------------------------------------------------------------------
 
-    async def monitor_sunshine_logs(self):
+    async def monitor_sunshine_stream_events(self):
         home_dir = os.path.expanduser("~")
-        log_path = os.path.join(home_dir, ".config/sunshine/sunshine.log")
+        log_path = os.path.join(home_dir, SUNSHINE_LOG_RELPATH)
 
         while True:
             try:
-                await self._tail_sunshine_log_once(log_path)
+                attached = await self._watch_sunshine_journal()
+                if attached:
+                    # journalctl ran fine and then exited (journald or the
+                    # user manager restarted, the unit vanished, ...).
+                    # Reattach quickly; no need to involve the fallback.
+                    await asyncio.sleep(1)
+                    continue
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                decky_plugin.logger.error(f"[pause-games] log monitor error: {e}")
-                await asyncio.sleep(5)
-            # Loop back around and reopen the log from scratch.
+                decky_plugin.logger.error(f"[pause-games] journal monitor error: {e}")
+
+            # No usable journal: keep streaming pause working via the
+            # legacy log tailer and retry the journal again later.
+            decky_plugin.logger.warning(
+                "[pause-games] sunshine journal unavailable, "
+                f"falling back to {log_path}"
+            )
+            try:
+                await asyncio.wait_for(
+                    self._tail_sunshine_log_once(log_path), timeout=60
+                )
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                decky_plugin.logger.error(f"[pause-games] log fallback error: {e}")
+            await asyncio.sleep(2)
+
+    # -- journalctl helpers ---------------------------------------------
+
+    @staticmethod
+    def _journal_candidate_uids() -> list[int]:
+        uids = [os.getuid()]
+        # Plugins normally run as the desktop user. If the loader runs
+        # them as root there is no /run/user/0 user manager to ask, so
+        # fall back to the first real logind runtime directory.
+        if uids[0] == 0:
+            try:
+                for name in sorted(os.listdir("/run/user")):
+                    if name.isdigit():
+                        uid = int(name)
+                        if uid != 0 and os.path.exists(f"/run/user/{uid}/bus"):
+                            uids.append(uid)
+            except OSError:
+                pass
+        return uids
+
+    @staticmethod
+    def _journal_env(uid: int) -> dict[str, str]:
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = ""
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{uid}/bus"
+        return env
+
+    async def _journal_unit_loaded(self, env: dict[str, str]) -> bool:
+        # `journalctl --user -u <unknown unit>` exits 0 and prints nothing,
+        # so it cannot tell "no such unit" apart from "no entries yet".
+        # Ask the user manager for the unit's load state instead.
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "systemctl", "--user", "show",
+                "-p", "LoadState", "--value", SUNSHINE_USER_UNIT,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+        except Exception:
+            return False
+
+        try:
+            out, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        return out.decode(errors="ignore").strip() == "loaded"
+
+    async def _watch_sunshine_journal(self) -> bool:
+        for uid in self._journal_candidate_uids():
+            env = self._journal_env(uid)
+            if not await self._journal_unit_loaded(env):
+                continue
+            decky_plugin.logger.info(
+                f"[pause-games] following sunshine journal "
+                f"(uid {uid}, unit {SUNSHINE_USER_UNIT})"
+            )
+            return await self._follow_sunshine_journal(env)
+        return False
+
+    async def _follow_sunshine_journal(self, env: dict[str, str]) -> bool:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "journalctl", "--user",
+                "-u", SUNSHINE_USER_UNIT,
+                "-f",        # follow
+                "-n", "0",   # only new entries, like the old seek-to-end
+                "--no-pager",
+                "-o", "cat", # "[<ts>]: Info: CLIENT CONNECTED"
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+        except Exception as e:
+            decky_plugin.logger.error(f"[pause-games] failed to start journalctl: {e}")
+            return False
+
+        try:
+            while True:
+                raw_line = await process.stdout.readline()
+                if not raw_line:
+                    decky_plugin.logger.warning(
+                        "[pause-games] journalctl exited unexpectedly, restarting"
+                    )
+                    break
+                try:
+                    await self._handle_sunshine_event(
+                        raw_line.decode(errors="ignore")
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    decky_plugin.logger.error(
+                        f"[pause-games] error handling journal line: {e}"
+                    )
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        return True
+
+    # -- legacy fallback: tail sunshine.log ------------------------------
+    # Kept for systems where the unit above is not a user service. Same
+    # inode/truncation detection as before: Sunshine can restart (around
+    # sleep/resume, after a reconnect glitch, ...), which either truncates
+    # sunshine.log in place or recreates it with a new inode, and a naive
+    # "open once, seek to end, readline() forever" tail then parks at an
+    # EOF that never advances again.
 
     async def _tail_sunshine_log_once(self, log_path: str):
         # Wait for the log file to exist (first boot, or Sunshine not started yet)
@@ -137,7 +291,7 @@ class Plugin:
                 line = f.readline()
                 if line:
                     last_pos = f.tell()
-                    await self._handle_log_line(line)
+                    await self._handle_sunshine_event(line)
                     continue
 
                 # No new data right now - before waiting, make sure the
@@ -163,7 +317,7 @@ class Plugin:
         finally:
             f.close()
 
-    async def _handle_log_line(self, line: str):
+    async def _handle_sunshine_event(self, line: str):
         # ---------------------------------------------------------------
         # CLIENT CONNECTED (Streaming Resumed)
         # ---------------------------------------------------------------
@@ -333,15 +487,14 @@ class Plugin:
             self.suspend_safety_task.cancel()
             self.suspend_safety_task = None
 
-        # Deliberately do NOT clear system_suspending yet. The sunshine
-        # log tailer was frozen for the whole suspend duration same as
-        # everything else, so a CLIENT DISCONNECTED line Sunshine wrote
-        # during that window may still be sitting unread in the log,
-        # and gets processed sometime after this handler runs (not
-        # necessarily before). If we clear the suppression flag before
-        # that happens, that stale disconnect line would see our
-        # just-resumed game as "currently unpaused" and immediately
-        # pause it right back.
+        # Deliberately do NOT clear system_suspending yet. Everything,
+        # journald included, is frozen for the whole suspend duration, so
+        # a CLIENT DISCONNECTED line Sunshine wrote during that window is
+        # queued in the journal and only reaches the watcher sometime
+        # after this handler runs (not necessarily before). If we clear
+        # the suppression flag before that happens, that stale disconnect
+        # line would see our just-resumed game as "currently unpaused" and
+        # immediately pause it right back.
 
         disabled_games = set(self.settings.getSetting("noAutoPauseSet", []))
 
@@ -384,8 +537,8 @@ class Plugin:
             await resume_if_paused(pid, "sunshine_paused_appid")
             self.sunshine_paused_appid = None
 
-        # Grace period: give the sunshine log tailer a chance to catch up
-        # on any backlog before we stop suppressing streaming-triggered
+        # Grace period: give the sunshine journal watcher a chance to
+        # catch up on any backlog before we stop suppressing streaming-triggered
         # auto-pause. Any CLIENT DISCONNECTED it processes in this window
         # is treated as a stale echo of the same suspend event, not a
         # genuine new disconnect.
@@ -463,17 +616,52 @@ class Plugin:
             return False
 
     async def pid_from_appid(self, appid: int) -> int:
-        pid = ""
+        # pgrep matches the *whole* argv string, and the modern Steam
+        # runtime wraps the real reaper in several processes that embed
+        # the reaper command line in their own argv
+        # (steam-runtime-launch-client, steam-runtime-supervisor, sh -c).
+        # An unanchored `/reaper\s.*AppId=N` pattern matched those wrappers
+        # too, and --oldest then picked the outermost one - which has no
+        # children of its own, so get_all_children() came back empty and
+        # pause()/resume() silently returned False for every game.
+        #
+        # Anchor the pattern to processes whose own argv[0] is the reaper
+        # binary, and keep a ps-based fallback for reaper builds where
+        # argv[0] is not a path.
+        clean_env = os.environ.copy()
+        clean_env["LD_LIBRARY_PATH"] = ""
+        pid = b""
         try:
-            clean_env = os.environ.copy()
-            clean_env["LD_LIBRARY_PATH"] = ""
-            with subprocess.Popen(["pgrep", "--full", "--oldest", f"/reaper\\s.*\\bAppId={appid}\\b"], stdout=subprocess.PIPE, env=clean_env) as p:
+            with subprocess.Popen(
+                ["pgrep", "--full", "--oldest",
+                 rf"^([^ ]*/)?reaper\s.*\bAppId={appid}\b"],
+                stdout=subprocess.PIPE,
+                env=clean_env,
+            ) as p:
                 pid = p.stdout.read().strip()
-        except:
-            return 0
-        if not pid:
-            return 0
-        return int(pid)
+        except Exception:
+            pid = b""
+        if pid:
+            return int(pid)
+
+        # Fallback: exact process name "reaper" whose command line carries
+        # this AppId as a standalone argument.
+        wanted = f"AppId={appid}"
+        try:
+            with subprocess.Popen(
+                ["ps", "-eo", "pid=,comm=,args="],
+                stdout=subprocess.PIPE,
+                env=clean_env,
+            ) as p:
+                for line in p.stdout.read().decode(errors="ignore").splitlines():
+                    parts = line.split(None, 2)
+                    if len(parts) != 3 or parts[1] != "reaper":
+                        continue
+                    if wanted in parts[2].split():
+                        return int(parts[0])
+        except Exception:
+            pass
+        return 0
 
     async def appid_from_pid(self, pid: int) -> int:
         # search upwards for the process that has the AppId= command line argument
