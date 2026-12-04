@@ -36,6 +36,21 @@ In addition to **Pause on focus loss**, **Also on overlay** will also pause apps
 - To manually pause or resume the game, press the game icon with the pause/play symbol in the **Pause Games list**.
 - To change which game should pause when **Pause on focus loss** is enabled, toggle the switch to the right of the **Pause Games list**.
 
+## Install
+
+Install from the latest release: download [`MoonPause.zip`](https://github.com/CocoShun/MoonPause/releases/latest/download/MoonPause.zip) and install it with Decky's install-from-zip:
+
+```
+Decky Settings -> Developer -> Install Plugin from ZIP File
+(You may need to enable Developer Mode first under General settings)
+```
+
+Or go to Decky Settings -> Developer -> Install Plugin from URL, paste this URL and click "Install":
+
+```
+https://github.com/CocoShun/MoonPause/releases/latest/download/MoonPause.zip
+```
+
 ## Known Issues
 
 - some games may not like being stopped and resumed too many times over extended periods of play while others work without issues. Make sure to save often if you intend to switch between games with the **Pause on focus loss** feature enabled.

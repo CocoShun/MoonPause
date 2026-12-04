@@ -763,12 +763,17 @@ class Plugin:
         # Anchor the pattern to processes whose own argv[0] is the reaper
         # binary, and keep a ps-based fallback for reaper builds where
         # argv[0] is not a path.
+        #
+        # Take the newest match (not the oldest): with SteamRT3 the game can
+        # be started more than once (e.g. after a relaunch) and an older
+        # stopped/leftover reaper may still match; the newest one owns the
+        # live children. Matches upstream SDH-PauseGames 65d835d.
         clean_env = os.environ.copy()
         clean_env["LD_LIBRARY_PATH"] = ""
         pid = b""
         try:
             with subprocess.Popen(
-                ["pgrep", "--full", "--oldest",
+                ["pgrep", "--full", "--newest",
                  rf"^([^ ]*/)?reaper\s.*\bAppId={appid}\b"],
                 stdout=subprocess.PIPE,
                 env=clean_env,
