@@ -97,6 +97,94 @@ class Plugin:
         # handler use the exact same notion of "the active game" as the
         # rest of the plugin, instead of deriving their own.
         self.focused_pid = 0
+        # --- diagnostic instrumentation (1.0.7) -----------------------
+        # Every pid tree we have SIGSTOP'd and not yet resumed. The
+        # drift watchdog re-checks these so a resume that did NOT go
+        # through pause()/resume() (an external SIGCONT, a Steam action,
+        # a frontend path that bypasses the backend) shows up in the log
+        # instead of silently unfreezing the game.
+        self.stopped_pids: set[int] = set()
+        self.drift_reported: set[int] = set()
+        self.drift_task = None
+
+    @staticmethod
+    def _caller_label() -> str:
+        """Short "who called me" label for the pause/resume trace lines.
+
+        Internal calls (suspend handler, sunshine handler, ...) point at
+        the main.py function that called us. Calls coming from the
+        frontend through Decky's RPC bridge have nothing but asyncio
+        frames above them, so they are labelled "decky-rpc" - the actual
+        frontend-side decision is traced by log_frontend() instead.
+        """
+        try:
+            frame = sys._getframe(2)
+        except ValueError:
+            return "unknown"
+        fallback = frame
+        for _ in range(10):
+            if frame is None:
+                break
+            mod = frame.f_globals.get("__name__", "")
+            if not mod.startswith(("asyncio", "uvloop", "concurrent.futures", "_asyncio")):
+                return (
+                    f"{os.path.basename(frame.f_code.co_filename)}"
+                    f":{frame.f_lineno}:{frame.f_code.co_name}"
+                )
+            frame = frame.f_back
+        return "decky-rpc"
+
+    @staticmethod
+    def _proc_state(pid: int) -> str | None:
+        try:
+            with open(f"/proc/{pid}/stat", "r") as f:
+                data = f.read()
+        except OSError:
+            return None
+        return data[data.rfind(")") + 2]
+
+    @staticmethod
+    def _proc_comm(pid: int) -> str:
+        try:
+            with open(f"/proc/{pid}/comm", "r") as f:
+                return f.read().strip()
+        except OSError:
+            return "?"
+
+    async def _watch_pause_drift(self):
+        """Log when something resumes a tree we paused, without us doing it.
+
+        We track the exact pids pause() stopped. While they should be
+        stopped, any state other than T means an external SIGCONT (or a
+        process exiting, which we ignore). This is how a mystery thaw
+        gets a timestamp and a pid in the plugin log.
+        """
+        while True:
+            try:
+                for pid in list(self.stopped_pids):
+                    state = self._proc_state(pid)
+                    if state is None:
+                        # Process exited - nothing to watch anymore.
+                        self.stopped_pids.discard(pid)
+                        self.drift_reported.discard(pid)
+                        continue
+                    if state != "T":
+                        if pid not in self.drift_reported:
+                            self.drift_reported.add(pid)
+                            decky_plugin.logger.warning(
+                                f"[pause-games] pause drift: pid {pid} "
+                                f"({self._proc_comm(pid)}) is '{state}' but we "
+                                "stopped it - something resumed it outside "
+                                "pause()/resume()"
+                            )
+                    elif pid in self.drift_reported:
+                        # It got stopped again (e.g. we re-paused the tree).
+                        self.drift_reported.discard(pid)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                decky_plugin.logger.error(f"[pause-games] drift watchdog error: {e}")
+            await asyncio.sleep(2)
 
     # Asyncio-compatible long-running code, executed in a task when the plugin is loaded
     async def _main(self):
@@ -104,6 +192,7 @@ class Plugin:
         self.settings.read()
         self.stream_monitor_task = asyncio.create_task(self.monitor_sunshine_stream_events())
         self.suspend_resume_task = asyncio.create_task(self.monitor_suspend_resume())
+        self.drift_task = asyncio.create_task(self._watch_pause_drift())
 
     # Function called first during the unload process, utilize this to handle your plugin being stopped, but not
     # completely removed
@@ -116,6 +205,8 @@ class Plugin:
             self.suspend_safety_task.cancel()
         if self.resume_grace_task:
             self.resume_grace_task.cancel()
+        if self.drift_task:
+            self.drift_task.cancel()
 
     # Function called after `_unload` during uninstall, utilize this to clean up processes and other remnants of your
     # plugin that may remain on the system
@@ -691,35 +782,65 @@ class Plugin:
             return False
 
     async def pause(self, pid: int) -> bool:
+        caller = self._caller_label()
         pids = get_all_children(pid)
-        if pids:
-            command = ["kill", "-SIGSTOP"]
-            command.extend(pids)
-            try:
-                clean_env = os.environ.copy()
-                clean_env["LD_LIBRARY_PATH"] = ""
-                ok = subprocess.run(command, stderr=sys.stderr, stdout=sys.stdout, env=clean_env).returncode == 0
-                if ok:
-                    self.last_paused_pid = pid
-                return ok
-            except:
-                return False
-        else:
+        if not pids:
+            decky_plugin.logger.warning(
+                f"[pause-games] pause({pid}) called from {caller}: no child "
+                "processes found, nothing to stop"
+            )
+            return False
+        command = ["kill", "-SIGSTOP"]
+        command.extend(pids)
+        try:
+            clean_env = os.environ.copy()
+            clean_env["LD_LIBRARY_PATH"] = ""
+            ok = subprocess.run(command, stderr=sys.stderr, stdout=sys.stdout, env=clean_env).returncode == 0
+            if ok:
+                self.last_paused_pid = pid
+                stopped = {int(p) for p in pids}
+                self.stopped_pids.update(stopped)
+                self.drift_reported.difference_update(stopped)
+            decky_plugin.logger.info(
+                f"[pause-games] pause({pid}) called from {caller}: "
+                f"SIGSTOP {len(pids)} pids -> {'ok' if ok else 'failed'}"
+            )
+            return ok
+        except Exception as e:
+            decky_plugin.logger.error(
+                f"[pause-games] pause({pid}) called from {caller} raised: {e}"
+            )
             return False
 
 
     async def resume(self, pid: int) -> bool:
+        caller = self._caller_label()
         pids = get_all_children(pid)
-        if pids:
-            command = ["kill", "-SIGCONT"]
-            command.extend(pids)
-            try:
-                clean_env = os.environ.copy()
-                clean_env["LD_LIBRARY_PATH"] = ""
-                return subprocess.run(command, stderr=sys.stderr, stdout=sys.stdout, env=clean_env).returncode == 0
-            except:
-                return False
-        else:
+        if not pids:
+            decky_plugin.logger.warning(
+                f"[pause-games] resume({pid}) called from {caller}: no child "
+                "processes found, nothing to continue"
+            )
+            return False
+        command = ["kill", "-SIGCONT"]
+        command.extend(pids)
+        try:
+            clean_env = os.environ.copy()
+            clean_env["LD_LIBRARY_PATH"] = ""
+            ok = subprocess.run(command, stderr=sys.stderr, stdout=sys.stdout, env=clean_env).returncode == 0
+            if ok:
+                resumed = {int(p) for p in pids}
+                self.stopped_pids.difference_update(resumed)
+                self.drift_reported.difference_update(resumed)
+            decky_plugin.logger.info(
+                f"[pause-games] resume({pid}) called from {caller}: "
+                f"SIGCONT {len(pids)} pids -> {'ok' if ok else 'failed'}"
+            )
+            return ok
+        except Exception as e:
+            decky_plugin.logger.error(
+                f"[pause-games] resume({pid}) called from {caller} raised: {e}"
+            )
             return False
 
     async def terminate(self, pid: int) -> bool:
@@ -849,6 +970,20 @@ class Plugin:
 
     async def save_setting(self, key: str, value: Any) -> None:
         self.settings.setSetting(key, value)
+
+    async def log_frontend(self, message: str) -> None:
+        """Persist a frontend-side trace line into the backend plugin log.
+
+        The frontend's console.log goes to the Steam UI console, which is
+        not persisted; focus-change / resume decisions therefore leave no
+        evidence in the plugin log. Everything the frontend wants us to
+        see later comes through here.
+        """
+        try:
+            text = str(message)[:500]
+        except Exception:
+            text = "<unprintable>"
+        decky_plugin.logger.info(f"[pause-games][fe] {text}")
 
     async def add_no_auto_pause_set(self, appid: int) -> None:
         curr = set(self.settings.getSetting("noAutoPauseSet", []))
