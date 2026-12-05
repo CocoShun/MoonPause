@@ -55,6 +55,7 @@ https://github.com/CocoShun/MoonPause/releases/latest/download/MoonPause.zip
 
 - some games may not like being stopped and resumed too many times over extended periods of play while others work without issues. Make sure to save often if you intend to switch between games with the **Pause on focus loss** feature enabled.
 - some games may stop responding to input once they are resumed which could be an issue related to the Steam Client getting confused between different control layouts used by the running games. Sometimes force resuming or closing another running game can fix the input issue.
+- When the Sunshine host is left idle for about 5 minutes, Steam's screensaver kicks in and keeps rendering on top of the paused game, which adds noticeable CPU/GPU load even though the game itself is stopped. This is normal behaviour, not a pause/resume failure; consider disabling the Steam screensaver on the host if you rely on an idle streaming host.
 
 ## Future ideas
 
