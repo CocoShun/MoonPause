@@ -7,7 +7,6 @@ import { debounce, throttle } from "lodash";
 import {
   appid_from_pid,
   is_paused,
-  log_frontend,
   pause,
   pid_from_appid,
   resume,
@@ -18,14 +17,6 @@ import {
   //getResumeObservable,
   getSuspendResumeObservable,
 } from "./sleep/suspendResumeObservables";
-
-// Persist frontend trace lines into the backend plugin log (1.0.7
-// diagnostics). console.log goes to the Steam UI console, which is not
-// saved, so every pause/resume decision we take here would otherwise be
-// invisible when investigating a "game thawed by itself" report.
-const feLog = (msg: string) => {
-  void log_frontend(msg).catch(() => {});
-};
 
 // only the needed subset of the SteamClient
 declare var SteamClient: {
@@ -191,9 +182,6 @@ export async function resumeApp(appid: number | string) {
 
   const appMD = await getAppMetaData(appid);
   appMD.is_paused = await is_paused(appMD.instanceid);
-  feLog(
-    `resumeApp(${appid}) pid=${appMD.instanceid} paused=${appMD.is_paused} sticky=${appMD.sticky_state}`,
-  );
   // Gate on sticky_state, not last_pause_state: sticky_state is the only
   // field that actually reflects "the user explicitly wants this app to
   // stay paused" (it's set exclusively by the manual pause/resume button
@@ -318,7 +306,6 @@ export function setupSuspendResumeHandler(): () => void {
   const onSuspend = async () => {
     systemWillSuspend = true;
     activeAppidAtSuspend = lastFocusedGameAppid;
-    feLog(`suspend observable: suspend (activeAppidAtSuspend=${activeAppidAtSuspend}, pauseBeforeSuspend=${Settings.data.pauseBeforeSuspend})`);
     if (suspendSafetyTimer) clearTimeout(suspendSafetyTimer);
     suspendSafetyTimer = setTimeout(() => {
       systemWillSuspend = false;
@@ -365,7 +352,6 @@ export function setupSuspendResumeHandler(): () => void {
     // again.
     const activeAppid = activeAppidAtSuspend;
     activeAppidAtSuspend = null;
-    feLog(`suspend observable: resume (resuming appid=${activeAppid})`);
     if (activeAppid !== null) {
       await resumeApp(activeAppid);
     }
@@ -480,9 +466,6 @@ export function setupFocusChangeHandler(): () => void {
         if (systemWillSuspend) {
           return;
         }
-        feLog(
-          `focus event: appid=${fce.focusedApp.appid} pid=${fce.focusedApp.pid} autoPause=${Settings.data.autoPause} key=${validKeyEvent?.eKey} force=${forceNextFocusChangeEvent}`,
-        );
         // skip if we already got such an event before, unless we just
         // resumed from suspend - in that case the currently-focused
         // pid/appid will usually be identical to what they were before
@@ -552,9 +535,6 @@ export function setupFocusChangeHandler(): () => void {
               // deriving its own.
               await set_focused_pid(appMD.instanceid, Number(a.appid));
               if (appMD.is_paused) {
-                feLog(
-                  `focus -> RESUME appid=${a.appid} pid=${appMD.instanceid} (focused, was paused)`,
-                );
                 appMD.is_paused = !(await resume(appMD.instanceid));
                 appMD.pause_state_callbacks.forEach((cb) =>
                   cb(appMD.is_paused),
@@ -563,9 +543,6 @@ export function setupFocusChangeHandler(): () => void {
             } else {
               // the app is not in focus or the overlay is on
               if (!appMD.is_paused) {
-                feLog(
-                  `focus -> PAUSE appid=${a.appid} pid=${appMD.instanceid} (focus lost, overlay=${overlayPause})`,
-                );
                 appMD.is_paused = await pause(appMD.instanceid);
                 appMD.pause_state_callbacks.forEach((cb) =>
                   cb(appMD.is_paused),

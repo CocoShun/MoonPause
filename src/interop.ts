@@ -10,6 +10,5 @@ export const appid_from_pid = callable<[pid: number], number>("appid_from_pid");
 export const set_focused_pid = callable<[pid: number, appid: number], void>("set_focused_pid");
 export const load_settings = callable<[], any>("load_settings");
 export const save_setting = callable<[key: string, value: any], void>("save_setting");
-export const log_frontend = callable<[message: string], void>("log_frontend");
 export const add_no_auto_pause_set = callable<[appid: number], void>("add_no_auto_pause_set");
 export const remove_no_auto_pause_set = callable<[appid: number], void>("remove_no_auto_pause_set");
