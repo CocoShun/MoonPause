@@ -1,6 +1,7 @@
 import sys
 import subprocess
 import os
+import re
 import asyncio
 import tempfile
 import time
@@ -57,6 +58,26 @@ class Plugin:
         self.stream_monitor_task = None
         self.streaming_active = True
         self.sunshine_paused_appid = None
+        # AppID Sunshine launched for this stream session, parsed from its
+        # journal line "Executing: [steam steam://rungameid/N]". When the
+        # client starts a game through Sunshine's app list, Steam never
+        # fires a focus-change event for it (the stream owns the display),
+        # so the frontend's focused_pid/lastFocusedAppid can stay stuck on
+        # whatever was focused before - which made the disconnect pause
+        # resolve to nothing. This is the most direct evidence of what the
+        # current stream is showing.
+        self.streamed_appid = 0
+        # Session-end watchdog. Sunshine does not always log
+        # "CLIENT DISCONNECTED": when the client ends the session through
+        # some paths (e.g. quitting the stream / stopping the app from the
+        # host side), Sunshine only logs that it restored the host's
+        # default audio sink and runs the app's Undo Cmd - no disconnect
+        # line at all. Track the virtual sink Sunshine installs while
+        # streaming (sink-sunshine-*) and treat "default sink restored to
+        # a non-sunshine sink" as the session's end, debounced by a few
+        # seconds so a normal CLIENT DISCONNECTED can cancel it first.
+        self.streaming_sink_active = False
+        self.session_end_task = None
         self.suspend_resume_task = None
         # The most recent pid we successfully SIGSTOP'd, regardless of
         # which feature called pause() - overlay-pause, focus-loss,
@@ -116,6 +137,8 @@ class Plugin:
             self.suspend_safety_task.cancel()
         if self.resume_grace_task:
             self.resume_grace_task.cancel()
+        if self.session_end_task:
+            self.session_end_task.cancel()
 
     # Function called after `_unload` during uninstall, utilize this to clean up processes and other remnants of your
     # plugin that may remain on the system
@@ -407,7 +430,7 @@ class Plugin:
         moves again. Fall back to the last appid the frontend reported
         before the reload so streaming pause / resume-on-wake still work.
         """
-        if self.focused_pid:
+        if self.focused_pid and os.path.exists(f"/proc/{self.focused_pid}"):
             return self.focused_pid
         appid = 0
         try:
@@ -418,12 +441,115 @@ class Plugin:
             return 0
         return await self.pid_from_appid(appid)
 
+    async def _running_game_candidates(self) -> list[tuple[int, int]]:
+        """(appid, reaper pid) for every currently running Steam game."""
+        seen: dict[int, int] = {}
+        try:
+            with subprocess.Popen(
+                ["ps", "-eo", "pid=,comm=,args="],
+                stdout=subprocess.PIPE,
+            ) as p:
+                for line in p.stdout.read().decode(errors="ignore").splitlines():
+                    parts = line.split(None, 2)
+                    if len(parts) != 3 or parts[1] != "reaper":
+                        continue
+                    match = re.search(r"\bAppId=(\d+)\b", parts[2])
+                    if match:
+                        seen[int(match.group(1))] = int(parts[0])
+        except Exception as e:
+            decky_plugin.logger.warning(
+                f"[pause-games] could not scan running games: {e}"
+            )
+        return list(seen.items())
+
+    async def _resolve_stream_game_pid(self) -> int:
+        """Resolve the game the current stream session is showing.
+
+        Order of evidence:
+        1. the appid Sunshine launched for this session (most accurate when
+           the client started the game from Sunshine's app list - Steam
+           does not report that game as focused in that case),
+        2. the frontend's focused game, if its process still exists,
+        3. the last appid the frontend reported before focus was lost,
+        4. the running game with the largest process tree (normal case on
+           a Game Mode host: exactly one game is running).
+        """
+        if self.streamed_appid:
+            pid = await self.pid_from_appid(self.streamed_appid)
+            if pid:
+                decky_plugin.logger.info(
+                    f"[pause-games] using appid {self.streamed_appid} launched by sunshine"
+                )
+                return pid
+
+        if self.focused_pid and os.path.exists(f"/proc/{self.focused_pid}"):
+            if get_all_children(self.focused_pid):
+                decky_plugin.logger.info(
+                    f"[pause-games] using frontend focused pid {self.focused_pid}"
+                )
+                return self.focused_pid
+
+        appid = 0
+        try:
+            appid = int(self.settings.getSetting("lastFocusedAppid", 0) or 0)
+        except (TypeError, ValueError):
+            appid = 0
+        if appid:
+            pid = await self.pid_from_appid(appid)
+            if pid:
+                decky_plugin.logger.info(
+                    f"[pause-games] using lastFocusedAppid {appid} (pid {pid})"
+                )
+                return pid
+
+        best_appid, best_pid, best_children = 0, 0, 0
+        for cand_appid, cand_pid in await self._running_game_candidates():
+            children = len(get_all_children(cand_pid))
+            if children > best_children:
+                best_appid, best_pid, best_children = cand_appid, cand_pid, children
+        if best_pid:
+            decky_plugin.logger.info(
+                f"[pause-games] falling back to running appid {best_appid} "
+                f"(pid {best_pid}, {best_children} processes)"
+            )
+        return best_pid
+
     async def _handle_sunshine_event(self, line: str):
+        # Remember which app Sunshine itself launched for this session -
+        # this is the game the stream is showing, even when Steam never
+        # reports it as focused (typical when the client starts the game
+        # from Sunshine's app list).
+        rungame = re.search(r"steam://rungameid/(\d+)", line)
+        if rungame:
+            self.streamed_appid = int(rungame.group(1))
+            decky_plugin.logger.info(
+                f"[pause-games] sunshine launched appid {self.streamed_appid}; "
+                f"will pause it on disconnect"
+            )
+
+        # Track the session's audio sink lifecycle. Sunshine installs a
+        # sink-sunshine-* virtual sink while streaming and restores the
+        # host's default sink when the session ends. Not every way of
+        # ending a session logs "CLIENT DISCONNECTED" (quitting the stream
+        # from the host side, for example, only logs the sink restore and
+        # the app's Undo Cmd), but the sink restore is always logged - see
+        # _session_end_after_grace().
+        sink = re.search(r"Setting default sink to: \[([^\]]+)\]", line)
+        if sink:
+            sink_name = sink.group(1)
+            if "sunshine" in sink_name:
+                self.streaming_sink_active = True
+            elif self.streaming_sink_active and self.streaming_active:
+                self.streaming_sink_active = False
+                self._schedule_session_end_watchdog()
+
         # ---------------------------------------------------------------
         # CLIENT CONNECTED (Streaming Resumed)
         # ---------------------------------------------------------------
         if "CLIENT CONNECTED" in line:
             self.streaming_active = True
+            self.streaming_sink_active = False
+            self._cancel_session_end_watchdog()
             decky_plugin.logger.info("[pause-games] sunshine CLIENT CONNECTED")
 
             # Resume ONLY the active game that was specifically paused by
@@ -454,53 +580,94 @@ class Plugin:
         # ---------------------------------------------------------------
         elif "CLIENT DISCONNECTED" in line:
             self.streaming_active = False
+            self._cancel_session_end_watchdog()
             decky_plugin.logger.info("[pause-games] sunshine CLIENT DISCONNECTED")
+            await self._handle_stream_end("CLIENT DISCONNECTED")
 
-            # A suspend commonly drops the stream too. If one is in
-            # progress (or we're still in the post-resume grace period),
-            # the built-in overlay-pause / pause-before-suspend
-            # mechanisms already own pausing for this transition - don't
-            # also pause here, or the two can race/fight each other.
-            if self.system_suspending:
-                decky_plugin.logger.info(
-                    "[pause-games] CLIENT DISCONNECTED suppressed: system_suspending is True"
-                )
-                return
+    def _schedule_session_end_watchdog(self):
+        self._cancel_session_end_watchdog()
+        self.session_end_task = asyncio.create_task(self._session_end_after_grace())
 
-            # Refresh settings cache from disk
-            if hasattr(self.settings, "read"):
-                self.settings.read()
+    def _cancel_session_end_watchdog(self):
+        task = self.session_end_task
+        self.session_end_task = None
+        if task and not task.done():
+            task.cancel()
 
-            # Query the exact setting key used by the React frontend ("autoPause")
-            raw_auto_pause = self.settings.getSetting("autoPause", True)
+    async def _session_end_after_grace(self):
+        try:
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            return
+        if not self.streaming_active:
+            return
+        self.streaming_active = False
+        decky_plugin.logger.info(
+            "[pause-games] stream session ended without CLIENT DISCONNECTED "
+            "(Sunshine restored the default audio sink); treating it as a disconnect"
+        )
+        await self._handle_stream_end("session ended without CLIENT DISCONNECTED")
 
-            # Type-safe truthiness check for booleans, strings ("true"/"1"), and ints
-            if isinstance(raw_auto_pause, str):
-                is_auto_pause_enabled = raw_auto_pause.lower() in ("true", "1", "yes")
-            else:
-                is_auto_pause_enabled = bool(raw_auto_pause)
+    async def _handle_stream_end(self, trigger: str):
+        """Pause the stream's game when the streaming session ends.
 
-            # If autoPause is disabled in the UI, do not pause the game
-            if not is_auto_pause_enabled:
-                return
+        Shared by the normal CLIENT DISCONNECTED path and the sink-based
+        watchdog, so both behave identically (autoPause, noAutoPauseSet and
+        suspend suppression all apply).
+        """
+        # A suspend commonly drops the stream too. If one is in progress
+        # (or we're still in the post-resume grace period), the built-in
+        # overlay-pause / pause-before-suspend mechanisms already own
+        # pausing for this transition - don't also pause here, or the two
+        # can race/fight each other.
+        if self.system_suspending:
+            decky_plugin.logger.info(
+                f"[pause-games] {trigger} suppressed: system_suspending is True"
+            )
+            return
 
-            # Pause the game the frontend currently considers focused -
-            # the same signal setupFocusChangeHandler itself uses, kept
-            # up to date via set_focused_pid() - rather than deriving our
-            # own notion of "active" via a pgrep heuristic.
-            game_pid = await self._active_game_pid()
-            if game_pid and not await self.is_paused(game_pid):
-                game_appid = await self.appid_from_pid(game_pid)
-                disabled_games = set(self.settings.getSetting("noAutoPauseSet", []))
+        # Refresh settings cache from disk
+        if hasattr(self.settings, "read"):
+            self.settings.read()
 
-                if game_appid not in disabled_games:
-                    if await self.pause(game_pid):
-                        decky_plugin.logger.info(
-                            f"[pause-games] CLIENT DISCONNECTED: paused pid {game_pid} (appid {game_appid})"
-                        )
-                        # appid 0 means "could not resolve" - don't store
-                        # a bogus 0 for the resume-on-connect path.
-                        self.sunshine_paused_appid = game_appid or None
+        # Query the exact setting key used by the React frontend ("autoPause")
+        raw_auto_pause = self.settings.getSetting("autoPause", True)
+
+        # Type-safe truthiness check for booleans, strings ("true"/"1"), and ints
+        if isinstance(raw_auto_pause, str):
+            is_auto_pause_enabled = raw_auto_pause.lower() in ("true", "1", "yes")
+        else:
+            is_auto_pause_enabled = bool(raw_auto_pause)
+
+        # If autoPause is disabled in the UI, do not pause the game
+        if not is_auto_pause_enabled:
+            return
+
+        # Pause the game the current stream is showing. Prefer the appid
+        # Sunshine launched for this session, then the frontend's focus
+        # tracking, then a running-game scan - see
+        # _resolve_stream_game_pid().
+        game_pid = await self._resolve_stream_game_pid()
+        if not game_pid:
+            decky_plugin.logger.warning(
+                f"[pause-games] {trigger}: could not resolve a running "
+                f"game (streamed_appid={self.streamed_appid}, "
+                f"focused_pid={self.focused_pid}, "
+                f"lastFocusedAppid={self.settings.getSetting('lastFocusedAppid', 0)}) "
+                f"- nothing paused"
+            )
+        if game_pid and not await self.is_paused(game_pid):
+            game_appid = await self.appid_from_pid(game_pid)
+            disabled_games = set(self.settings.getSetting("noAutoPauseSet", []))
+
+            if game_appid not in disabled_games:
+                if await self.pause(game_pid):
+                    decky_plugin.logger.info(
+                        f"[pause-games] {trigger}: paused pid {game_pid} (appid {game_appid})"
+                    )
+                    # appid 0 means "could not resolve" - don't store
+                    # a bogus 0 for the resume-on-connect path.
+                    self.sunshine_paused_appid = game_appid or None
 
     # -------------------------------------------------------------------
     # OS-level suspend/resume detection (systemd-logind)
