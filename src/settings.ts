@@ -10,6 +10,9 @@ type SettingStruct = {
     pauseBeforeSuspend: boolean;
     autoPause: boolean;
     overlayPause: boolean;
+    segmentedFreeze: boolean;
+    segmentIntervalMin: number;
+    segmentThawSec: number;
     noAutoPauseSet: Set<number>;
   };
 
@@ -18,6 +21,9 @@ type SettingStruct = {
       pauseBeforeSuspend: false,
       autoPause: false,
       overlayPause: false,
+      segmentedFreeze: false,
+      segmentIntervalMin: 20,
+      segmentThawSec: 4,
       noAutoPauseSet: new Set(),
     } as const;
 

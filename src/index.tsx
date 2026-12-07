@@ -7,6 +7,7 @@ import {
   PanelSection,
   PanelSectionRow,
   Router,
+  SliderField,
   Toggle,
   ToggleField,
 } from "@decky/ui";
@@ -154,6 +155,9 @@ function Content() {
   const [pauseBeforeSuspend, setPauseBeforeSuspend] = useState<boolean>(Settings.data.pauseBeforeSuspend);
   const [autoPause, setAutoPause] = useState<boolean>(Settings.data.autoPause);
   const [overlayPause, setOverlayPause] = useState<boolean>(Settings.data.overlayPause);
+  const [segmentedFreeze, setSegmentedFreeze] = useState<boolean>(Settings.data.segmentedFreeze);
+  const [segmentIntervalMin, setSegmentIntervalMin] = useState<number>(Settings.data.segmentIntervalMin);
+  const [segmentThawSec, setSegmentThawSec] = useState<number>(Settings.data.segmentThawSec);
 
   useEffect(() => {
     const unregisterRunningAppsChange = backend.registerForRunningAppsChange(
@@ -205,6 +209,56 @@ function Content() {
               await Settings.save("overlayPause", state);
             }}
             disabled={!autoPause}
+          />
+        </PanelSectionRow>
+      )}
+      {autoPause && (
+        <PanelSectionRow>
+          <ToggleField
+            checked={segmentedFreeze}
+            label="  ↳ Segmented freeze (experimental)"
+            tooltip="Thaws a paused game for a few seconds every N minutes and freezes it again, so the audio connection queue does not pile up. Works around a libpulse crash that only happens after very long freezes (2h+)."
+            onChange={async (state) => {
+              setSegmentedFreeze(state);
+              await Settings.save("segmentedFreeze", state);
+            }}
+            disabled={!autoPause}
+          />
+        </PanelSectionRow>
+      )}
+      {autoPause && segmentedFreeze && (
+        <PanelSectionRow>
+          <SliderField
+            label="   Thaw every"
+            value={segmentIntervalMin}
+            min={5}
+            max={120}
+            step={5}
+            showValue={true}
+            valueSuffix="min"
+            onChange={async (value: number) => {
+              const v = Math.round(value);
+              setSegmentIntervalMin(v);
+              await Settings.save("segmentIntervalMin", v);
+            }}
+          />
+        </PanelSectionRow>
+      )}
+      {autoPause && segmentedFreeze && (
+        <PanelSectionRow>
+          <SliderField
+            label="   Thaw for"
+            value={segmentThawSec}
+            min={2}
+            max={15}
+            step={1}
+            showValue={true}
+            valueSuffix="s"
+            onChange={async (value: number) => {
+              const v = Math.round(value);
+              setSegmentThawSec(v);
+              await Settings.save("segmentThawSec", v);
+            }}
           />
         </PanelSectionRow>
       )}

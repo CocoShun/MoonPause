@@ -35,6 +35,7 @@ In addition to **Pause on focus loss**, **Also on overlay** will also pause apps
 
 - To manually pause or resume the game, press the game icon with the pause/play symbol in the **Pause Games list**.
 - To change which game should pause when **Pause on focus loss** is enabled, toggle the switch to the right of the **Pause Games list**.
+- **Segmented freeze (experimental)**: for very long pauses, the game process can be woken up briefly every few minutes and frozen again, instead of staying stopped for hours. Some Windows games on Proton crash when a freeze lasts for well over an hour (the audio client inside the game, libpulse, hits a pool accounting assertion while tearing down its connection on resume). Thawing for a few seconds periodically keeps that connection queue short, which avoids the crash. Defaults are 20 minutes between thaws and a 4 second thaw; see the plugin settings.
 
 ## Install
 

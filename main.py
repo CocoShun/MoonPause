@@ -5,6 +5,7 @@ import re
 import asyncio
 import tempfile
 import time
+import threading
 from typing import Any
 
 # The decky plugin module is located at decky-loader/plugin
@@ -118,6 +119,9 @@ class Plugin:
         # handler use the exact same notion of "the active game" as the
         # rest of the plugin, instead of deriving their own.
         self.focused_pid = 0
+        # pid -> (thread, stop_event) for the optional segmented-freeze
+        # keepers (see _segment_keeper_loop).
+        self.segment_keepers = {}
 
     # Asyncio-compatible long-running code, executed in a task when the plugin is loaded
     async def _main(self):
@@ -139,6 +143,7 @@ class Plugin:
             self.resume_grace_task.cancel()
         if self.session_end_task:
             self.session_end_task.cancel()
+        self._stop_all_segment_keepers()
 
     # Function called after `_unload` during uninstall, utilize this to clean up processes and other remnants of your
     # plugin that may remain on the system
@@ -857,39 +862,163 @@ class Plugin:
         except:
             return False
 
+    # -------------------------------------------------------------------
+    # Segmented freezing (optional mitigation for very long freezes)
+    # -------------------------------------------------------------------
+    # A multi-hour SIGSTOP starves the frozen process' PulseAudio connection:
+    # the server keeps queueing requests that the frozen client cannot drain,
+    # and when the client finally runs it tears down a pstream full of queued
+    # memblocks - which is where libpulse 17.0 trips the pool accounting
+    # assertion in pa_memblock_unref (pulsecore/memblock.c:236 stat_remove).
+    # Observed with Silver Pines after a 110 minute freeze; freezes of 16
+    # minutes or less never reproduced it. This option periodically thaws the
+    # tree for a few seconds so that queue drains, then re-freezes it.
+    SEGMENT_MIN_INTERVAL_SECONDS = 60
+    SEGMENT_MIN_THAW_SECONDS = 1.0
+    SEGMENT_MAX_THAW_SECONDS = 30.0
+
+    def _segmented_freeze_config(self) -> tuple[float, float] | None:
+        """Return (interval_seconds, thaw_seconds) or None when disabled."""
+        try:
+            enabled = self.settings.getSetting("segmentedFreeze", False)
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() in ("true", "1", "yes", "on")
+            if not enabled:
+                return None
+            interval = float(self.settings.getSetting("segmentIntervalMin", 20)) * 60.0
+            thaw = float(self.settings.getSetting("segmentThawSec", 4))
+        except Exception:
+            return None
+        interval = max(float(self.SEGMENT_MIN_INTERVAL_SECONDS), interval)
+        thaw = max(self.SEGMENT_MIN_THAW_SECONDS, min(self.SEGMENT_MAX_THAW_SECONDS, thaw))
+        return interval, thaw
+
+    def _signal_pids(self, sig: str, pids: list[str]) -> bool:
+        if not pids:
+            return False
+        try:
+            clean_env = os.environ.copy()
+            clean_env["LD_LIBRARY_PATH"] = ""
+            command = ["kill", f"-{sig}"]
+            command.extend(pids)
+            return subprocess.run(
+                command, stderr=sys.stderr, stdout=sys.stdout, env=clean_env
+            ).returncode == 0
+        except Exception:
+            return False
+
+    def _segment_keeper_loop(self, pid: int, stop: threading.Event, interval: float, thaw: float) -> None:
+        decky_plugin.logger.info(
+            "[pause-games] segmented freeze armed for pid %s (thaw %.1fs every %.0f min)"
+            % (pid, thaw, interval / 60.0)
+        )
+        while True:
+            if stop.wait(interval):
+                return
+            # Re-read the settings from disk once per cycle: this is an
+            # experimental knob, so a user editing settings.json (or the
+            # frontend changing the interval) should take effect without
+            # having to reload the whole plugin.
+            try:
+                self.settings.read()
+                config = self._segmented_freeze_config()
+                if config:
+                    interval, thaw = config
+            except Exception:
+                pass
+            if self.system_suspending:
+                # System suspend is in flight: nothing can run, skip the thaw.
+                continue
+            children = get_all_children(pid)
+            if not children:
+                decky_plugin.logger.info(
+                    "[pause-games] segmented freeze: pid %s tree is gone, keeper stops" % pid
+                )
+                return
+            thaw_started = time.time()
+            if not self._signal_pids("SIGCONT", children):
+                decky_plugin.logger.warning(
+                    "[pause-games] segmented freeze: SIGCONT failed for pid %s" % pid
+                )
+                return
+            decky_plugin.logger.info(
+                "[pause-games] segmented freeze: thawed %d processes (pid %s)"
+                % (len(children), pid)
+            )
+            if stop.wait(thaw) or stop.is_set():
+                # A real resume (or unload) took over during the thaw; resume()
+                # sends its own SIGCONT, so just leave the tree running.
+                decky_plugin.logger.info(
+                    "[pause-games] segmented freeze: resume during thaw, keeper exits (pid %s)" % pid
+                )
+                return
+            children = get_all_children(pid)
+            if not children:
+                decky_plugin.logger.info(
+                    "[pause-games] segmented freeze: pid %s tree gone after thaw" % pid
+                )
+                return
+            if not self._signal_pids("SIGSTOP", children):
+                decky_plugin.logger.warning(
+                    "[pause-games] segmented freeze: SIGSTOP failed for pid %s" % pid
+                )
+                return
+            decky_plugin.logger.info(
+                "[pause-games] segmented freeze: re-froze %d processes after %.1fs thaw (pid %s)"
+                % (len(children), time.time() - thaw_started, pid)
+            )
+
+    def _start_segment_keeper(self, pid: int) -> None:
+        if self.system_suspending:
+            return
+        config = self._segmented_freeze_config()
+        if config is None:
+            return
+        existing = self.segment_keepers.get(pid)
+        if existing and existing[0].is_alive():
+            return
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=self._segment_keeper_loop,
+            args=(pid, stop, config[0], config[1]),
+            name="moonpause-segment-%s" % pid,
+            daemon=True,
+        )
+        self.segment_keepers[pid] = (thread, stop)
+        thread.start()
+
+    def _stop_segment_keeper(self, pid: int) -> None:
+        entry = self.segment_keepers.pop(pid, None)
+        if not entry:
+            return
+        thread, stop = entry
+        stop.set()
+        thread.join(timeout=2.0)
+
+    def _stop_all_segment_keepers(self) -> None:
+        for pid in list(self.segment_keepers.keys()):
+            self._stop_segment_keeper(pid)
+
     async def pause(self, pid: int) -> bool:
         pids = get_all_children(pid)
-        if pids:
-            command = ["kill", "-SIGSTOP"]
-            command.extend(pids)
-            try:
-                clean_env = os.environ.copy()
-                clean_env["LD_LIBRARY_PATH"] = ""
-                ok = subprocess.run(command, stderr=sys.stderr, stdout=sys.stdout, env=clean_env).returncode == 0
-                if ok:
-                    self.last_paused_pid = pid
-                return ok
-            except:
-                return False
-        else:
-            return False
+        if pids and self._signal_pids("SIGSTOP", pids):
+            self.last_paused_pid = pid
+            self._start_segment_keeper(pid)
+            return True
+        return False
 
 
     async def resume(self, pid: int) -> bool:
+        # Stop the keeper first: it must not re-freeze the tree after this
+        # resume's SIGCONT.
+        self._stop_segment_keeper(pid)
         pids = get_all_children(pid)
         if pids:
-            command = ["kill", "-SIGCONT"]
-            command.extend(pids)
-            try:
-                clean_env = os.environ.copy()
-                clean_env["LD_LIBRARY_PATH"] = ""
-                return subprocess.run(command, stderr=sys.stderr, stdout=sys.stdout, env=clean_env).returncode == 0
-            except:
-                return False
-        else:
-            return False
+            return self._signal_pids("SIGCONT", pids)
+        return False
 
     async def terminate(self, pid: int) -> bool:
+        self._stop_segment_keeper(pid)
         pids = get_all_children(pid)
         if pids:
             command = ["kill", "-SIGTERM"]
@@ -904,6 +1033,7 @@ class Plugin:
             return False
 
     async def kill(self, pid: int) -> bool:
+        self._stop_segment_keeper(pid)
         pids = get_all_children(pid)
         if pids:
             command = ["kill", "-SIGKILL"]
