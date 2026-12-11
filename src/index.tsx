@@ -16,7 +16,7 @@ import { useEffect, useState } from "react";
 import { FaStream, FaPlay, FaPause, FaMoon } from "react-icons/fa";
 
 import * as backend from "./backend";
-import { pause, resume } from "./interop";
+import { force_resume, pause } from "./interop";
 import { Settings } from "./settings";
 
 function AppItem({app, autoPause}: {app: backend.AppOverviewExt, autoPause: boolean}) {
@@ -49,7 +49,7 @@ function AppItem({app, autoPause}: {app: backend.AppOverviewExt, autoPause: bool
       const appMD = await backend.getAppMetaData(Number(app.appid));
       if (
         !(await (isPaused
-          ? resume(appMD.instanceid)
+          ? force_resume(appMD.instanceid)
           : pause(appMD.instanceid)))
       ) {
         return;
@@ -155,6 +155,7 @@ function Content() {
   const [pauseBeforeSuspend, setPauseBeforeSuspend] = useState<boolean>(Settings.data.pauseBeforeSuspend);
   const [autoPause, setAutoPause] = useState<boolean>(Settings.data.autoPause);
   const [overlayPause, setOverlayPause] = useState<boolean>(Settings.data.overlayPause);
+  const [streamFreezeManualResume, setStreamFreezeManualResume] = useState<boolean>(Settings.data.streamFreezeManualResume);
   const [segmentedFreeze, setSegmentedFreeze] = useState<boolean>(Settings.data.segmentedFreeze);
   const [segmentIntervalMin, setSegmentIntervalMin] = useState<number>(Settings.data.segmentIntervalMin);
   const [segmentThawSec, setSegmentThawSec] = useState<number>(Settings.data.segmentThawSec);
@@ -207,6 +208,20 @@ function Content() {
             onChange={async (state) => {
               setOverlayPause(state);
               await Settings.save("overlayPause", state);
+            }}
+            disabled={!autoPause}
+          />
+        </PanelSectionRow>
+      )}
+      {autoPause && (
+        <PanelSectionRow>
+          <ToggleField
+            checked={streamFreezeManualResume}
+            label="  ↳ Unfreeze only manually/on reconnect"
+            tooltip="A game paused because the Moonlight stream ended stays frozen until you resume it from the app list above or reconnect the stream. Focus changes and wake-from-suspend will not thaw it."
+            onChange={async (state) => {
+              setStreamFreezeManualResume(state);
+              await Settings.save("streamFreezeManualResume", state);
             }}
             disabled={!autoPause}
           />

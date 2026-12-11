@@ -3,6 +3,10 @@ import { callable } from "@decky/api"
 export const is_paused = callable<[pid: number], boolean>("is_paused");
 export const pause = callable<[pid: number], boolean>("pause");
 export const resume = callable<[pid: number], boolean>("resume");
+// Like resume(), but also lifts a "stream ended" freeze when the
+// streamFreezeManualResume option is on. Only the manual pause/resume
+// button should use this.
+export const force_resume = callable<[pid: number], boolean>("force_resume");
 // export const terminate = callable<[pid: number], boolean>("terminate");
 // export const kill = callable<[pid: number], boolean>("kill");
 export const pid_from_appid = callable<[appid: number], number>("pid_from_appid");

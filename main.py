@@ -55,10 +55,24 @@ class Plugin:
     SUSPEND_SAFETY_SECONDS = 30
     RESUME_GRACE_SECONDS = 10
 
+    # When on, a game frozen because the streaming session ended may only be
+    # thawed manually (the pause/resume button in the plugin) or by the
+    # stream reconnecting. Automatic paths - the frontend focus handler and
+    # the wake-from-suspend handlers - must leave it alone. Read live on
+    # every resume so toggling it takes effect without a plugin reload.
+    STREAM_FREEZE_LOCK_SETTING = "streamFreezeManualResume"
+
     def __init__(self):
         self.stream_monitor_task = None
         self.streaming_active = True
         self.sunshine_paused_appid = None
+        # pid -> appid for every game WE froze because its stream ended.
+        # This is what _stream_freeze_locked() consults: while the option is
+        # on, resume() refuses to SIGCONT these trees unless the caller is
+        # the manual resume path or a stream reconnect. Entries are dropped
+        # on the first successful resume (manual, reconnect, or normal once
+        # the option is disabled) and lazily pruned when the pid disappears.
+        self.stream_frozen = {}
         # AppID Sunshine launched for this stream session, parsed from its
         # journal line "Executing: [steam steam://rungameid/N]". When the
         # client starts a game through Sunshine's app list, Steam never
@@ -566,18 +580,25 @@ class Plugin:
             # stay paused." Resuming indiscriminately here would override
             # that on every stream reconnect.
             if self.sunshine_paused_appid is not None:
-                game_pid = await self.pid_from_appid(self.sunshine_paused_appid)
+                paused_appid = self.sunshine_paused_appid
+                game_pid = await self.pid_from_appid(paused_appid)
                 if game_pid != 0:
                     disabled_games = set(self.settings.getSetting("noAutoPauseSet", []))
 
-                    if self.sunshine_paused_appid not in disabled_games:
+                    if paused_appid not in disabled_games:
                         if await self.is_paused(game_pid):
                             decky_plugin.logger.info(
                                 f"[pause-games] CLIENT CONNECTED: resuming pid {game_pid} "
-                                f"(appid {self.sunshine_paused_appid}) that we paused on disconnect"
+                                f"(appid {paused_appid}) that we paused on disconnect"
                             )
-                            await self.resume(game_pid)
+                            # force=True: reconnecting the stream is one of
+                            # the two allowed ways to lift a stream-end
+                            # freeze (STREAM_FREEZE_LOCK_SETTING).
+                            await self.resume(game_pid, force=True)
 
+                # Reconnecting lifts the freeze even when the game had
+                # already exited and there was nothing left to thaw.
+                self._clear_stream_frozen_appid(paused_appid)
                 self.sunshine_paused_appid = None
 
         # ---------------------------------------------------------------
@@ -673,6 +694,46 @@ class Plugin:
                     # appid 0 means "could not resolve" - don't store
                     # a bogus 0 for the resume-on-connect path.
                     self.sunshine_paused_appid = game_appid or None
+                    # Remember exactly which process tree this freeze
+                    # belongs to, so the optional "manual/reconnect only"
+                    # lock can tell it apart from games paused by focus
+                    # changes or by the user (see resume()).
+                    self.stream_frozen[game_pid] = game_appid or 0
+
+    # -------------------------------------------------------------------
+    # Stream-end freeze lock (manual resume / reconnect only)
+    # -------------------------------------------------------------------
+    def _stream_freeze_lock_enabled(self) -> bool:
+        """Whether stream-end freezes may only be lifted manually/on reconnect."""
+        try:
+            enabled = self.settings.getSetting(self.STREAM_FREEZE_LOCK_SETTING, False)
+        except Exception:
+            return False
+        if isinstance(enabled, str):
+            return enabled.strip().lower() in ("true", "1", "yes", "on")
+        return bool(enabled)
+
+    def _is_stream_frozen_pid(self, pid: int) -> bool:
+        """True when pid still belongs to a game frozen by a stream end.
+
+        Runs a liveness check first: a record whose process is gone is
+        stale and must never block a later game that happens to reuse the
+        pid.
+        """
+        if not pid or pid not in self.stream_frozen:
+            return False
+        if not os.path.exists(f"/proc/{pid}"):
+            self.stream_frozen.pop(pid, None)
+            return False
+        return True
+
+    def _stream_freeze_locked(self, pid: int) -> bool:
+        return self._stream_freeze_lock_enabled() and self._is_stream_frozen_pid(pid)
+
+    def _clear_stream_frozen_appid(self, appid: int) -> None:
+        for frozen_pid, frozen_appid in list(self.stream_frozen.items()):
+            if frozen_appid == appid:
+                self.stream_frozen.pop(frozen_pid, None)
 
     # -------------------------------------------------------------------
     # OS-level suspend/resume detection (systemd-logind)
@@ -788,20 +849,36 @@ class Plugin:
 
         disabled_games = set(self.settings.getSetting("noAutoPauseSet", []))
 
-        async def resume_if_paused(pid: int, source: str) -> None:
+        async def resume_if_paused(pid: int, source: str) -> bool:
+            """Resume pid on wake unless it is deliberately kept frozen.
+
+            Returns False when the game is a stream-end freeze the user
+            asked to keep (STREAM_FREEZE_LOCK_SETTING), True otherwise -
+            including when there was nothing to resume.
+            """
             if not pid:
-                return
+                return True
             appid = await self.appid_from_pid(pid)
             if appid in disabled_games:
                 decky_plugin.logger.info(
                     f"[pause-games] ({source}) pid {pid} (appid {appid}) is in noAutoPauseSet, skipping resume"
                 )
-                return
+                return True
+            if self._stream_freeze_locked(pid):
+                # Wake-from-suspend is an automatic path. A game frozen by
+                # a stream disconnect may only be thawed by the manual
+                # button or by the stream reconnecting.
+                decky_plugin.logger.info(
+                    f"[pause-games] ({source}) pid {pid} (appid {appid}) stays frozen on wake: "
+                    f"paused by a stream disconnect and {self.STREAM_FREEZE_LOCK_SETTING} is on"
+                )
+                return False
             if await self.is_paused(pid):
                 decky_plugin.logger.info(f"[pause-games] ({source}) resuming pid {pid} (appid {appid}) on wake")
                 await self.resume(pid)
             else:
                 decky_plugin.logger.info(f"[pause-games] ({source}) pid {pid} was already unpaused on wake")
+            return True
 
         # Primary: the game the frontend currently considers focused -
         # deliberately not last_paused_pid, since onSuspend's own "pause
@@ -823,10 +900,12 @@ class Plugin:
         # sunshine_paused_appid is the only record of that. Resolved and
         # resumed here too (resume_if_paused is a no-op if it's already
         # running, e.g. because it was the same app as focused_pid).
+        # Keep the record when the freeze is locked: the stream may still
+        # reconnect, and that reconnect is allowed to lift the freeze.
         if self.sunshine_paused_appid is not None:
             pid = await self.pid_from_appid(self.sunshine_paused_appid)
-            await resume_if_paused(pid, "sunshine_paused_appid")
-            self.sunshine_paused_appid = None
+            if await resume_if_paused(pid, "sunshine_paused_appid"):
+                self.sunshine_paused_appid = None
 
         # Grace period: give the sunshine journal watcher a chance to
         # catch up on any backlog before we stop suppressing streaming-triggered
@@ -1008,14 +1087,43 @@ class Plugin:
         return False
 
 
-    async def resume(self, pid: int) -> bool:
+    async def resume(self, pid: int, force: bool = False) -> bool:
+        # Single choke point for every auto-resume path (frontend focus
+        # handler, resume-on-wake, sink session watchdog). When the option
+        # is on, a tree we froze because its stream ended stays stopped
+        # until the user resumes it manually (force_resume) or reconnects
+        # the stream (CLIENT CONNECTED passes force=True).
+        if not force and self._stream_freeze_locked(pid):
+            decky_plugin.logger.info(
+                "[pause-games] refusing to resume pid %s: it was frozen by a "
+                "stream disconnect and %s is on (resume it manually or "
+                "reconnect the stream)" % (pid, self.STREAM_FREEZE_LOCK_SETTING)
+            )
+            return False
         # Stop the keeper first: it must not re-freeze the tree after this
         # resume's SIGCONT.
         self._stop_segment_keeper(pid)
         pids = get_all_children(pid)
         if pids:
-            return self._signal_pids("SIGCONT", pids)
+            if self._signal_pids("SIGCONT", pids):
+                # A successful resume ends the stream-freeze episode: drop
+                # the record so a later unrelated pause of the same game is
+                # handled normally again (and so the resume-on-connect
+                # bookkeeping does not fire for an already running game).
+                appid = self.stream_frozen.pop(pid, None)
+                if appid is not None and self.sunshine_paused_appid == appid:
+                    self.sunshine_paused_appid = None
+                return True
         return False
+
+    async def force_resume(self, pid: int) -> bool:
+        """Resume a game even when it is a locked stream-end freeze.
+
+        Used by the plugin's manual pause/resume button - the user
+        explicitly asking for this game to run is one of the two ways a
+        stream-end freeze may be lifted.
+        """
+        return await self.resume(pid, force=True)
 
     async def terminate(self, pid: int) -> bool:
         self._stop_segment_keeper(pid)

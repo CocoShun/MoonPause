@@ -10,6 +10,7 @@ type SettingStruct = {
     pauseBeforeSuspend: boolean;
     autoPause: boolean;
     overlayPause: boolean;
+    streamFreezeManualResume: boolean;
     segmentedFreeze: boolean;
     segmentIntervalMin: number;
     segmentThawSec: number;
@@ -21,6 +22,7 @@ type SettingStruct = {
       pauseBeforeSuspend: false,
       autoPause: false,
       overlayPause: false,
+      streamFreezeManualResume: false,
       segmentedFreeze: false,
       segmentIntervalMin: 20,
       segmentThawSec: 4,
