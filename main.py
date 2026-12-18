@@ -6,6 +6,7 @@ import asyncio
 import tempfile
 import time
 import threading
+import collections
 from typing import Any
 
 # The decky plugin module is located at decky-loader/plugin
@@ -18,8 +19,26 @@ from settings import SettingsManager
 # follow that unit's journal to learn when a streaming client connects or
 # disconnects.
 SUNSHINE_USER_UNIT = "app-dev.lizardbyte.app.Sunshine.service"
-# Legacy fallback: where Sunshine writes its own log file.
+# Where Sunshine writes its own log file. It is tailed *alongside* the
+# journal: journald rate-limits user@1000.service while Sunshine streams
+# (its encoder emits hundreds of thousands of verbose lines per minute),
+# silently dropping CLIENT DISCONNECTED / sink-restore lines from the
+# journal but never from this file.
 SUNSHINE_LOG_RELPATH = ".config/sunshine/sunshine.log"
+
+# The only Sunshine log lines _handle_sunshine_event reacts to. Checked
+# with plain substring tests so tailing the verbose log costs almost
+# nothing per line.
+SUNSHINE_EVENT_MARKERS = (
+    "CLIENT CONNECTED",
+    "CLIENT DISCONNECTED",
+    "Setting default sink to:",
+    "steam://rungameid/",
+)
+
+
+def is_sunshine_event_line(line: str) -> bool:
+    return any(marker in line for marker in SUNSHINE_EVENT_MARKERS)
 
 def get_all_children(pid: int) -> list[str]:
     pids = []
@@ -43,9 +62,6 @@ def get_all_children(pid: int) -> list[str]:
         return pids
 
 class Plugin:
-    # How long the legacy log fallback streams before the journal is
-    # probed again.
-    LOG_FALLBACK_SECONDS = 60
     # A journalctl that exits faster than this is treated as broken
     # rather than as "ran fine, reattach" - otherwise a journal that is
     # readable only by root makes the monitor loop spin on 1s restarts.
@@ -93,6 +109,12 @@ class Plugin:
         # seconds so a normal CLIENT DISCONNECTED can cancel it first.
         self.streaming_sink_active = False
         self.session_end_task = None
+        # Recently handled Sunshine event lines. The line text carries
+        # Sunshine's own timestamp ([...]: Info: CLIENT ...), so the same
+        # physical log line arriving from both the journal and the log
+        # file is identical and can be suppressed. Bounded so it never
+        # grows; 256 covers far more than any realistic cross-source lag.
+        self.recent_sunshine_lines = collections.deque(maxlen=256)
         self.suspend_resume_task = None
         # The most recent pid we successfully SIGSTOP'd, regardless of
         # which feature called pause() - overlay-pause, focus-loss,
@@ -169,37 +191,50 @@ class Plugin:
         pass
 
     # -------------------------------------------------------------------
-    # Sunshine stream event monitoring (journalctl)
+    # Sunshine stream event monitoring (journal + log file)
     # -------------------------------------------------------------------
-    # We used to tail ~/.config/sunshine/sunshine.log looking for "CLIENT
-    # CONNECTED" / "CLIENT DISCONNECTED" lines. That is fragile: Sunshine
-    # truncates or recreates the file on every restart (e.g. around system
-    # sleep/resume, or after a client reconnect glitch), so a naive tailer
-    # silently parks at an EOF that never advances again, and the path
-    # itself depends on Sunshine's prefix/config.
+    # Two sources are followed at the same time:
     #
-    # We now follow the journal of the Sunshine user service instead:
+    #   1. the journal of the Sunshine user service:
+    #        journalctl --user -u app-dev.lizardbyte.app.Sunshine.service \
+    #                   -f -n 0 --no-pager -o cat
+    #      journald handles rotation and Sunshine restarts and normally
+    #      delivers events first.
     #
-    #   journalctl --user -u app-dev.lizardbyte.app.Sunshine.service \
-    #              -f -n 0 --no-pager -o cat
+    #   2. Sunshine's own log file (~/.config/sunshine/sunshine.log),
+    #      with inode/truncation detection in _tail_sunshine_log_once so a
+    #      restart that recreates the file is handled.
     #
-    # journald handles rotation and Sunshine restarts for us, and the unit
-    # name is stable, so there is no inode/truncation bookkeeping left to
-    # do. The old log tailer is kept below purely as a fallback for
-    # systems where the Sunshine service is not a systemd *user* unit, or
-    # where the user journal is not reachable from the plugin's
-    # environment.
+    # The file is not a mere fallback: journald rate-limits
+    # user@1000.service once Sunshine's verbose encoder output starts
+    # (measured: "Suppressed 138757 messages from user@1000.service" per
+    # 30s window), which silently drops CLIENT DISCONNECTED and the
+    # sink-restore lines from the journal. The log file keeps every line,
+    # so tailing it guarantees the stream-end freeze still fires while
+    # the journal is lossy. Both feeds go through _process_sunshine_line,
+    # which drops a line already handled from the other source.
     # -------------------------------------------------------------------
 
     async def monitor_sunshine_stream_events(self):
         home_dir = os.path.expanduser("~")
         log_path = os.path.join(home_dir, SUNSHINE_LOG_RELPATH)
 
+        # Journal and file are both watched for the whole lifetime of the
+        # plugin. The journal normally delivers events first, but its
+        # rate limiting (see SUNSHINE_EVENT_MARKERS' comment) can drop
+        # them; the file tail is the backstop that never loses a line.
+        await asyncio.gather(
+            self._monitor_sunshine_journal(log_path),
+            self._monitor_sunshine_log_file(log_path),
+        )
+
+    async def _monitor_sunshine_journal(self, log_path: str):
         # Consecutive journal attach failures. journalctl can exit right
         # after starting (unreadable user journal, rate limiting on the
         # user manager, ...). Retrying it in a tight 1s loop would spin
-        # forever and flood the log, so after the first failure we keep
-        # the log tailer running and back off the journal probe.
+        # forever and flood the log, so back off the journal probe. The
+        # log tailer runs in its own task regardless, so stream events
+        # are still covered while the journal is unusable.
         failures = 0
 
         while True:
@@ -223,33 +258,34 @@ class Plugin:
             if failures == 1:
                 decky_plugin.logger.warning(
                     "[pause-games] sunshine journal unavailable, "
-                    f"falling back to {log_path}"
+                    f"relying on {log_path} until it recovers"
                 )
             elif failures % 10 == 0:
                 decky_plugin.logger.warning(
                     "[pause-games] still without a usable sunshine journal "
-                    f"after {failures} attempts, keeping the log fallback"
+                    f"after {failures} attempts"
                 )
 
-            # Keep streaming pause working via the legacy log tailer
-            # while the journal is unusable.
+            # 2s, 4s, 8s ... capped at 60s. Later retries stop a
+            # repeatedly-dying journalctl from burning CPU.
+            backoff = 2 if failures == 1 else min(2 ** min(failures, 6), 60)
+            await asyncio.sleep(backoff)
+
+    async def _monitor_sunshine_log_file(self, log_path: str):
+        # Sunshine's own log file, tailed continuously and independently
+        # of the journal. This is the safety net for journald dropping
+        # lines under rate limiting: the plugin's stream-end freeze
+        # must not depend on a verbose encoder flood not happening.
+        while True:
             try:
-                await asyncio.wait_for(
-                    self._tail_sunshine_log_once(log_path),
-                    timeout=self.LOG_FALLBACK_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                pass
+                await self._tail_sunshine_log_once(log_path)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                decky_plugin.logger.error(f"[pause-games] log fallback error: {e}")
-
-            # 2s, 4s, 8s ... capped at 60s. The first retry keeps the old
-            # cadence; later ones stop a repeatedly-dying journalctl from
-            # burning CPU.
-            backoff = 2 if failures == 1 else min(2 ** min(failures, 6), 60)
-            await asyncio.sleep(backoff)
+                decky_plugin.logger.error(
+                    f"[pause-games] log monitor error: {e}"
+                )
+                await asyncio.sleep(2)
 
     # -- journalctl helpers ---------------------------------------------
 
@@ -348,9 +384,9 @@ class Plugin:
                     if not raw_line:
                         break
                     try:
-                        await self._handle_sunshine_event(
-                            raw_line.decode(errors="ignore")
-                        )
+                        line = raw_line.decode(errors="ignore")
+                        if is_sunshine_event_line(line):
+                            await self._process_sunshine_line(line)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -414,7 +450,8 @@ class Plugin:
                 line = f.readline()
                 if line:
                     last_pos = f.tell()
-                    await self._handle_sunshine_event(line)
+                    if is_sunshine_event_line(line):
+                        await self._process_sunshine_line(line)
                     continue
 
                 # No new data right now - before waiting, make sure the
@@ -532,6 +569,14 @@ class Plugin:
                 f"(pid {best_pid}, {best_children} processes)"
             )
         return best_pid
+
+    async def _process_sunshine_line(self, line: str):
+        """Handle an event line from either source, once."""
+        key = line.strip()
+        if key in self.recent_sunshine_lines:
+            return
+        self.recent_sunshine_lines.append(key)
+        await self._handle_sunshine_event(line)
 
     async def _handle_sunshine_event(self, line: str):
         # Remember which app Sunshine itself launched for this session -
