@@ -12,6 +12,7 @@ type SettingStruct = {
     overlayPause: boolean;
     streamFreezeManualResume: boolean;
     segmentedFreeze: boolean;
+    sunshineLogPath: string;
     segmentIntervalMin: number;
     segmentThawSec: number;
     noAutoPauseSet: Set<number>;
@@ -24,6 +25,7 @@ type SettingStruct = {
       overlayPause: false,
       streamFreezeManualResume: false,
       segmentedFreeze: false,
+      sunshineLogPath: "",
       segmentIntervalMin: 20,
       segmentThawSec: 4,
       noAutoPauseSet: new Set(),

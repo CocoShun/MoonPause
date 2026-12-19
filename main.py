@@ -77,6 +77,10 @@ class Plugin:
     # the wake-from-suspend handlers - must leave it alone. Read live on
     # every resume so toggling it takes effect without a plugin reload.
     STREAM_FREEZE_LOCK_SETTING = "streamFreezeManualResume"
+    # Optional manual override for the Sunshine log file path. Empty means
+    # auto-detect: watch both the Sunshine journal and the default log file.
+    # When set, stream events are read from that file only.
+    SUNSHINE_LOG_SETTING = "sunshineLogPath"
 
     def __init__(self):
         self.stream_monitor_task = None
@@ -215,18 +219,85 @@ class Plugin:
     # which drops a line already handled from the other source.
     # -------------------------------------------------------------------
 
-    async def monitor_sunshine_stream_events(self):
-        home_dir = os.path.expanduser("~")
-        log_path = os.path.join(home_dir, SUNSHINE_LOG_RELPATH)
+    def _sunshine_default_log_path(self) -> str:
+        return os.path.join(os.path.expanduser("~"), SUNSHINE_LOG_RELPATH)
 
-        # Journal and file are both watched for the whole lifetime of the
-        # plugin. The journal normally delivers events first, but its
-        # rate limiting (see SUNSHINE_EVENT_MARKERS' comment) can drop
-        # them; the file tail is the backstop that never loses a line.
-        await asyncio.gather(
-            self._monitor_sunshine_journal(log_path),
-            self._monitor_sunshine_log_file(log_path),
-        )
+    def _configured_sunshine_log_path(self) -> str:
+        """Return the user's custom Sunshine log path, or "" for auto."""
+        try:
+            value = self.settings.getSetting(self.SUNSHINE_LOG_SETTING, "")
+        except Exception:
+            return ""
+        if not isinstance(value, str):
+            return ""
+        value = value.strip()
+        if not value:
+            return ""
+        return os.path.expanduser(value)
+
+    async def resolve_sunshine_log_dir(self) -> str:
+        """Directory the GUI file picker should open at for Sunshine logs."""
+        path = self._configured_sunshine_log_path() or self._sunshine_default_log_path()
+        if os.path.isdir(path):
+            return path
+        parent = os.path.dirname(path)
+        while parent and not os.path.isdir(parent):
+            next_parent = os.path.dirname(parent)
+            if next_parent == parent:
+                break
+            parent = next_parent
+        if parent and os.path.isdir(parent):
+            return parent
+        return os.path.expanduser("~")
+
+    async def monitor_sunshine_stream_events(self):
+        # Re-read the path setting every second so changing it in the
+        # frontend takes effect without reloading the plugin. In auto mode
+        # the journal and the default log file are watched together: the
+        # journal normally delivers events first, but its rate limiting
+        # (see SUNSHINE_EVENT_MARKERS' comment) can drop them, and the file
+        # tail is the backstop that never loses a line. When a custom path
+        # is configured, that file is the preferred source and is tailed
+        # on its own.
+        tasks: list[asyncio.Task] = []
+        current_custom = None
+        first_run = True
+        try:
+            while True:
+                custom = self._configured_sunshine_log_path()
+                if first_run or custom != current_custom:
+                    for task in tasks:
+                        task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    tasks = []
+                    current_custom = custom
+                    if custom:
+                        decky_plugin.logger.info(
+                            f"[pause-games] following custom sunshine log file {custom}"
+                        )
+                        tasks.append(asyncio.create_task(
+                            self._monitor_sunshine_log_file(custom)
+                        ))
+                    else:
+                        log_path = self._sunshine_default_log_path()
+                        decky_plugin.logger.info(
+                            "[pause-games] following sunshine journal and "
+                            f"default log file {log_path}"
+                        )
+                        tasks.append(asyncio.create_task(
+                            self._monitor_sunshine_journal(log_path)
+                        ))
+                        tasks.append(asyncio.create_task(
+                            self._monitor_sunshine_log_file(log_path)
+                        ))
+                    first_run = False
+                await asyncio.sleep(1)
+        finally:
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _monitor_sunshine_journal(self, log_path: str):
         # Consecutive journal attach failures. journalctl can exit right

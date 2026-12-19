@@ -4,7 +4,7 @@ Original Repo: https://github.com/popsUlfr/SDH-PauseGames
 
 This is a continuation of **popsUlfr's Pause Games** plugin, updated to support the latest Decky Loader and new features.
 
-Forked from the "https://github.com/wynn1212/SDH-PauseGames/tree/main" repo mainained by wynn1212. All funtion in the original plugin is untouched, with additional support for auto pause/unpause of the active game upon moonlight streaming loss/resume. The auto streaming pause/unpause works by following the systemd journal of the Sunshine user service (`journalctl --user -u app-dev.lizardbyte.app.Sunshine.service`), looking for "CLIENT CONNECTED" and "CLIENT DISCONNECTED" to trigger the pause/unpause event. Tailing `~/.config/sunshine/sunshine.log` is kept only as a fallback for systems where the Sunshine service is not a systemd user unit. 
+Forked from the "https://github.com/wynn1212/SDH-PauseGames/tree/main" repo mainained by wynn1212. All funtion in the original plugin is untouched, with additional support for auto pause/unpause of the active game upon moonlight streaming loss/resume. The auto streaming pause/unpause works by following the systemd journal of the Sunshine user service (`journalctl --user -u app-dev.lizardbyte.app.Sunshine.service`) and tailing Sunshine's own log file (`~/.config/sunshine/sunshine.log`) at the same time, looking for "CLIENT CONNECTED" and "CLIENT DISCONNECTED" to trigger the pause/unpause event. Watching the log file alongside the journal ensures stream events are not missed when journald rate-limits Sunshine's verbose output. A custom Sunshine log file path can be set in the plugin settings if Sunshine writes its log elsewhere. 
 
 
 A big thanks to **popsUlfr** for developing this amazing plugin!
@@ -37,6 +37,7 @@ In addition to **Pause on focus loss**, **Also on overlay** will also pause apps
 - To change which game should pause when **Pause on focus loss** is enabled, toggle the switch to the right of the **Pause Games list**.
 - **Unfreeze only manually/on reconnect**: when enabled, a game that was frozen because the Moonlight stream ended stays frozen until you resume it from the **Pause Games list** or reconnect the stream. Without it, local focus changes or a wake-from-suspend can thaw that game automatically on the host.
 - **Segmented freeze (experimental)**: for very long pauses, the game process can be woken up briefly every few minutes and frozen again, instead of staying stopped for hours. Some Windows games on Proton crash when a freeze lasts for well over an hour (the audio client inside the game, libpulse, hits a pool accounting assertion while tearing down its connection on resume). Thawing for a few seconds periodically keeps that connection queue short, which avoids the crash. Defaults are 20 minutes between thaws and a 4 second thaw; see the plugin settings.
+- **Sunshine log file (optional)**: click the path box to choose a log file with the GUI file picker, then press **Set** to read stream connect/disconnect events from that Sunshine log file instead of the auto-detected journal and `~/.config/sunshine/sunshine.log`. Press **Reset** to restore automatic detection.
 
 ## Install
 

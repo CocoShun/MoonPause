@@ -11,13 +11,15 @@ import {
   Toggle,
   ToggleField,
 } from "@decky/ui";
-import { definePlugin } from "@decky/api";
+import { definePlugin, openFilePicker, FileSelectionType } from "@decky/api";
 import { useEffect, useState } from "react";
 import { FaStream, FaPlay, FaPause, FaMoon } from "react-icons/fa";
 
 import * as backend from "./backend";
-import { force_resume, pause } from "./interop";
+import { force_resume, pause, resolve_sunshine_log_dir } from "./interop";
 import { Settings } from "./settings";
+
+const DEFAULT_SUNSHINE_LOG_PATH = "~/.config/sunshine/sunshine.log";
 
 function AppItem({app, autoPause}: {app: backend.AppOverviewExt, autoPause: boolean}) {
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -159,6 +161,29 @@ function Content() {
   const [segmentedFreeze, setSegmentedFreeze] = useState<boolean>(Settings.data.segmentedFreeze);
   const [segmentIntervalMin, setSegmentIntervalMin] = useState<number>(Settings.data.segmentIntervalMin);
   const [segmentThawSec, setSegmentThawSec] = useState<number>(Settings.data.segmentThawSec);
+  const [sunshineLogPath, setSunshineLogPath] = useState<string>(Settings.data.sunshineLogPath ?? "");
+  const [appliedSunshineLogPath, setAppliedSunshineLogPath] = useState<string>(Settings.data.sunshineLogPath ?? "");
+
+  const pickSunshineLogFile = async () => {
+    try {
+      const startPath = await resolve_sunshine_log_dir();
+      const result = await openFilePicker(
+        FileSelectionType.FILE,
+        startPath,
+        true,
+        false,
+        undefined,
+        undefined,
+        true,
+        true
+      );
+      if (result?.path) {
+        setSunshineLogPath(result.path);
+      }
+    } catch (e) {
+      console.error("MoonPause: failed to open Sunshine log file picker", e);
+    }
+  };
 
   useEffect(() => {
     const unregisterRunningAppsChange = backend.registerForRunningAppsChange(
@@ -275,6 +300,84 @@ function Content() {
               await Settings.save("segmentThawSec", v);
             }}
           />
+        </PanelSectionRow>
+      )}
+      {autoPause && (
+        <PanelSectionRow>
+          <Field
+            label="  ↳ Sunshine log file (optional)"
+            description={
+              appliedSunshineLogPath
+                ? `Custom path active: ${appliedSunshineLogPath}`
+                : `Auto-detected (journal + ${DEFAULT_SUNSHINE_LOG_PATH}). Click the box to choose a file, then press Set.`
+            }
+            childrenLayout="below"
+            childrenContainerWidth="max"
+            spacingBetweenLabelAndChild="none"
+          >
+            <Button
+              style={{
+                display: "block",
+                width: "100%",
+                minWidth: "0",
+                height: "36px",
+                padding: "0 12px",
+                boxSizing: "border-box",
+                textAlign: "left",
+                background: "#ffffff",
+                color: "#000000",
+              }}
+              onClick={pickSunshineLogFile}
+              onOKButton={pickSunshineLogFile}
+            >
+              <span
+                style={{
+                  display: "block",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  textAlign: "left",
+                }}
+              >
+                {sunshineLogPath || "Click to choose a Sunshine log file..."}
+              </span>
+            </Button>
+          </Field>
+        </PanelSectionRow>
+      )}
+      {autoPause && (
+        <PanelSectionRow>
+          <Focusable
+            style={{
+              display: "flex",
+              gap: "8px",
+              justifyContent: "flex-end",
+              paddingTop: "4px",
+            }}
+          >
+            <Button
+              style={{ minWidth: "88px", height: "32px" }}
+              onClick={async () => {
+                const value = sunshineLogPath.trim();
+                setSunshineLogPath(value);
+                setAppliedSunshineLogPath(value);
+                await Settings.save("sunshineLogPath", value);
+              }}
+            >
+              Set
+            </Button>
+            <Button
+              style={{ minWidth: "88px", height: "32px" }}
+              disabled={!sunshineLogPath && !appliedSunshineLogPath}
+              onClick={async () => {
+                setSunshineLogPath("");
+                setAppliedSunshineLogPath("");
+                await Settings.save("sunshineLogPath", "");
+              }}
+            >
+              Reset
+            </Button>
+          </Focusable>
         </PanelSectionRow>
       )}
       {runningApps.length ? (
