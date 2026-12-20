@@ -38,6 +38,7 @@ In addition to **Pause on focus loss**, **Also on overlay** will also pause apps
 - **Unfreeze only manually/on reconnect**: when enabled, a game that was frozen because the Moonlight stream ended stays frozen until you resume it from the **Pause Games list** or reconnect the stream. Without it, local focus changes or a wake-from-suspend can thaw that game automatically on the host.
 - **Segmented freeze (experimental)**: for very long pauses, the game process can be woken up briefly every few minutes and frozen again, instead of staying stopped for hours. Some Windows games on Proton crash when a freeze lasts for well over an hour (the audio client inside the game, libpulse, hits a pool accounting assertion while tearing down its connection on resume). Thawing for a few seconds periodically keeps that connection queue short, which avoids the crash. Defaults are 20 minutes between thaws and a 4 second thaw; see the plugin settings.
 - **Sunshine log file (optional)**: click the path box to choose a log file with the GUI file picker, then press **Set** to read stream connect/disconnect events from that Sunshine log file instead of the auto-detected journal and `~/.config/sunshine/sunshine.log`. Press **Reset** to restore automatic detection.
+- **Language**: switch the plugin interface between English and Simplified Chinese.
 
 ## Install
 

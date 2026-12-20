@@ -13,6 +13,7 @@ type SettingStruct = {
     streamFreezeManualResume: boolean;
     segmentedFreeze: boolean;
     sunshineLogPath: string;
+    language: string;
     segmentIntervalMin: number;
     segmentThawSec: number;
     noAutoPauseSet: Set<number>;
@@ -26,6 +27,7 @@ type SettingStruct = {
       streamFreezeManualResume: false,
       segmentedFreeze: false,
       sunshineLogPath: "",
+      language: "en",
       segmentIntervalMin: 20,
       segmentThawSec: 4,
       noAutoPauseSet: new Set(),

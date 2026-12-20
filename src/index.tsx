@@ -1,6 +1,7 @@
 import {
   beforePatch,
   Button,
+  DropdownItem,
   Field,
   Focusable,
   Marquee,
@@ -17,6 +18,7 @@ import { FaStream, FaPlay, FaPause, FaMoon } from "react-icons/fa";
 
 import * as backend from "./backend";
 import { force_resume, pause, resolve_sunshine_log_dir } from "./interop";
+import { LANGUAGES, STRINGS, normalizeLanguage, type Language } from "./i18n";
 import { Settings } from "./settings";
 
 const DEFAULT_SUNSHINE_LOG_PATH = "~/.config/sunshine/sunshine.log";
@@ -163,6 +165,8 @@ function Content() {
   const [segmentThawSec, setSegmentThawSec] = useState<number>(Settings.data.segmentThawSec);
   const [sunshineLogPath, setSunshineLogPath] = useState<string>(Settings.data.sunshineLogPath ?? "");
   const [appliedSunshineLogPath, setAppliedSunshineLogPath] = useState<string>(Settings.data.sunshineLogPath ?? "");
+  const [language, setLanguage] = useState<Language>(normalizeLanguage(Settings.data.language));
+  const t = STRINGS[language];
 
   const pickSunshineLogFile = async () => {
     try {
@@ -199,10 +203,23 @@ function Content() {
   return (
     <PanelSection>
       <PanelSectionRow>
+        <DropdownItem
+          label={t.language}
+          rgOptions={LANGUAGES}
+          selectedOption={language}
+          menuLabel={t.language}
+          onChange={async (option) => {
+            const nextLanguage = normalizeLanguage(option.data);
+            setLanguage(nextLanguage);
+            await Settings.save("language", nextLanguage);
+          }}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
         <ToggleField
           checked={pauseBeforeSuspend}
-          label="Pause before Suspend"
-          tooltip="Pause all apps before suspend and resume those not explicitely paused."
+          label={t.pauseBeforeSuspend}
+          tooltip={t.pauseBeforeSuspendTooltip}
           icon={<FaMoon />}
           onChange={async (state) => {
             setPauseBeforeSuspend(state);
@@ -214,8 +231,8 @@ function Content() {
         <ToggleField
           bottomSeparator={autoPause ? "none" : "standard"}
           checked={autoPause}
-          label="Pause on focus/streaming loss"
-          tooltip="Pauses apps not in focus when switching between them or when moonlight connection is lost"
+          label={t.pauseOnFocusLoss}
+          tooltip={t.pauseOnFocusLossTooltip}
           icon={<FaStream />}
           onChange={async (state) => {
             setAutoPause(state);
@@ -228,8 +245,8 @@ function Content() {
         <PanelSectionRow>
           <ToggleField
             checked={overlayPause}
-            label=" ↳ Also on overlay"
-            tooltip="Pause apps when interacting with Steam Overlay."
+            label={t.alsoOnOverlay}
+            tooltip={t.alsoOnOverlayTooltip}
             onChange={async (state) => {
               setOverlayPause(state);
               await Settings.save("overlayPause", state);
@@ -242,8 +259,8 @@ function Content() {
         <PanelSectionRow>
           <ToggleField
             checked={streamFreezeManualResume}
-            label="  ↳ Unfreeze only manually/on reconnect"
-            tooltip="A game paused because the Moonlight stream ended stays frozen until you resume it from the app list above or reconnect the stream. Focus changes and wake-from-suspend will not thaw it."
+            label={t.unfreezeManual}
+            tooltip={t.unfreezeManualTooltip}
             onChange={async (state) => {
               setStreamFreezeManualResume(state);
               await Settings.save("streamFreezeManualResume", state);
@@ -256,8 +273,8 @@ function Content() {
         <PanelSectionRow>
           <ToggleField
             checked={segmentedFreeze}
-            label="  ↳ Segmented freeze (experimental)"
-            tooltip="Thaws a paused game for a few seconds every N minutes and freezes it again, so the audio connection queue does not pile up. Works around a libpulse crash that only happens after very long freezes (2h+)."
+            label={t.segmentedFreeze}
+            tooltip={t.segmentedFreezeTooltip}
             onChange={async (state) => {
               setSegmentedFreeze(state);
               await Settings.save("segmentedFreeze", state);
@@ -269,13 +286,13 @@ function Content() {
       {autoPause && segmentedFreeze && (
         <PanelSectionRow>
           <SliderField
-            label="   Thaw every"
+            label={t.thawEvery}
             value={segmentIntervalMin}
             min={5}
             max={120}
             step={5}
             showValue={true}
-            valueSuffix="min"
+            valueSuffix={t.thawEverySuffix}
             onChange={async (value: number) => {
               const v = Math.round(value);
               setSegmentIntervalMin(v);
@@ -287,13 +304,13 @@ function Content() {
       {autoPause && segmentedFreeze && (
         <PanelSectionRow>
           <SliderField
-            label="   Thaw for"
+            label={t.thawFor}
             value={segmentThawSec}
             min={2}
             max={15}
             step={1}
             showValue={true}
-            valueSuffix="s"
+            valueSuffix={t.thawForSuffix}
             onChange={async (value: number) => {
               const v = Math.round(value);
               setSegmentThawSec(v);
@@ -305,11 +322,11 @@ function Content() {
       {autoPause && (
         <PanelSectionRow>
           <Field
-            label="  ↳ Sunshine log file (optional)"
+            label={t.sunshineLogFile}
             description={
               appliedSunshineLogPath
-                ? `Custom path active: ${appliedSunshineLogPath}`
-                : `Auto-detected (journal + ${DEFAULT_SUNSHINE_LOG_PATH}). Click the box to choose a file, then press Set.`
+                ? t.sunshineCustomActive(appliedSunshineLogPath)
+                : t.sunshineAutoDetected(DEFAULT_SUNSHINE_LOG_PATH)
             }
             childrenLayout="below"
             childrenContainerWidth="max"
@@ -339,7 +356,7 @@ function Content() {
                   textAlign: "left",
                 }}
               >
-                {sunshineLogPath || "Click to choose a Sunshine log file..."}
+                {sunshineLogPath || t.sunshinePickPlaceholder}
               </span>
             </Button>
           </Field>
@@ -364,7 +381,7 @@ function Content() {
                 await Settings.save("sunshineLogPath", value);
               }}
             >
-              Set
+              {t.set}
             </Button>
             <Button
               style={{ minWidth: "88px", height: "32px" }}
@@ -375,7 +392,7 @@ function Content() {
                 await Settings.save("sunshineLogPath", "");
               }}
             >
-              Reset
+              {t.reset}
             </Button>
           </Focusable>
         </PanelSectionRow>
@@ -389,33 +406,32 @@ function Content() {
       ) : (
         <div style={{ fontSize: "80%" }}>
           <strong>
-            <em>- Pause before Suspend</em>
+            <em>{t.helpPauseBeforeSuspend}</em>
           </strong>
           <br />
-          Pauses all apps before system suspend.
+          {t.helpPauseBeforeSuspendLine1}
           <br />
-          May fix audio issues.
+          {t.helpPauseBeforeSuspendLine2}
           <br />
           <strong>
-            <em>- Pause on focus/streaming loss</em>
+            <em>{t.helpPauseOnFocus}</em>
           </strong>
           <br />
-          Automatically pauses apps not in focus or when moonlight connection is lost.
-          Manually setting the state of an app in this mode will sticky them{" "}
-          <FaPlay color="deepskyblue" /> <FaPause color="deepskyblue" /> until
-          they are manually changed back.
+          {t.helpPauseOnFocusLine1}{" "}
+          <FaPlay color="deepskyblue" /> <FaPause color="deepskyblue" />{" "}
+          {t.helpPauseOnFocusLine2}
           <br />
           <strong>
-            <em>- Also on overlay</em>
+            <em>{t.helpAlsoOnOverlay}</em>
           </strong>
           <br />
-          Additionally pauses apps while interacting with the Steam Overlay.
+          {t.helpAlsoOnOverlayLine}
           <br />
           <strong>
-            <em>Applications will appear here.</em>
+            <em>{t.helpAppsAppear}</em>
           </strong>
           <br />
-          To manually pause/resume the apps, press the apps icon.
+          {t.helpManualToggle}
           <br />
         </div>
       )}
